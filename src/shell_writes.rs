@@ -1516,7 +1516,6 @@ impl Lexer<'_> {
         };
         if let Some(strip) = self.expect_delimiter.take()
             && let Some(first) = words.first()
-            && format!("<<{}", first.text) != crate::unwrap::HEREDOC_MARK
         {
             self.heredocs.push((first.text.clone(), strip));
         }

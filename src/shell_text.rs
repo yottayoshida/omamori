@@ -5,6 +5,8 @@ use std::ops::Range;
 pub(crate) struct Heredoc {
     pub(crate) operator: Range<usize>,
     pub(crate) body: Range<usize>,
+    pub(crate) quoted: bool,
+    pub(crate) to_stdin: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -232,6 +234,11 @@ pub(crate) fn certain_heredocs(text: &str) -> Option<Vec<Heredoc>> {
     let mut found = Vec::new();
     let mut i = 0;
     while i < bytes.len() {
+        // Not a character like any other, as the tracker has it: one that
+        // begins a word comments out the `]]`, and any `<<` after it.
+        if bytes[i] == b'#' && tracker.top() == Some(Ctx::Cond) && bytes[i - 1] != b'$' {
+            return None;
+        }
         match tracker.step(bytes, i) {
             Step::Next(n) | Step::Comment(n) => i = n,
             Step::Heredoc => {
@@ -287,8 +294,12 @@ impl PlainQuotes {
         }
     }
 
+    fn inside(&self) -> bool {
+        self.single || self.double || self.ansi || self.escaped
+    }
+
     fn comment_starts_here(&self) -> bool {
-        !self.single && !self.double && !self.ansi && !self.escaped && self.between_words
+        !self.inside() && self.between_words
     }
 
     fn advance(&mut self, c: u8) {
@@ -377,6 +388,13 @@ pub(crate) fn protect_hashes(text: &str) -> Cow<'_, str> {
                 i = n.min(bytes.len());
                 continue;
             }
+            // Not followed for its quotes: the splitter passes over it, and
+            // the `'` of a `# don't` opens nothing.
+            Step::Comment(end) if plain.comment_starts_here() => {
+                out.extend_from_slice(&bytes[i..end]);
+                i = end;
+                continue;
+            }
             Step::Comment(end) => end,
             Step::Heredoc | Step::NestedHeredoc => match read_operator(bytes, i) {
                 Some((delimiter, quoted, strip_tabs, end)) => {
@@ -406,6 +424,71 @@ pub(crate) fn protect_hashes(text: &str) -> Cow<'_, str> {
         String::from_utf8(out)
             .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned()),
     )
+}
+
+pub(crate) struct Command<'a> {
+    pub(crate) text: &'a str,
+    pub(crate) feeds_a_pipe: bool,
+}
+
+// Not a guess where this and the word splitter part ways: the splitter nests
+// no quotes, and past one it has not closed it reads other words than these.
+// Nor at a `[[` that may be an argument: the tracker reads on from it to a
+// `]]`, over the end of the command.
+pub(crate) fn top_level_commands(text: &str) -> Option<Vec<Command<'_>>> {
+    let bytes = text.as_bytes();
+    let mut tracker = Tracker::new();
+    let mut plain = PlainQuotes::new();
+    let mut commands = Vec::new();
+    let mut start = 0;
+    let mut i = 0;
+    while i < bytes.len() {
+        let depth = tracker.stack.len();
+        if depth == 0 && plain.inside() {
+            return None;
+        }
+        let step = tracker.step(bytes, i);
+        let opens_a_test = tracker.stack.len() > depth && tracker.top() == Some(Ctx::Cond);
+        if opens_a_test && !text[start..i].trim().is_empty() {
+            return None;
+        }
+        let passed_over = matches!(step, Step::Comment(_)) && plain.comment_starts_here();
+        let separator = separator_at(bytes, i).filter(|_| depth == 0);
+        let next = separator
+            .map_or_else(|| step_end(step, i), |(_, len)| i + len)
+            .min(bytes.len());
+        if !passed_over {
+            bytes[i..next].iter().for_each(|&c| plain.advance(c));
+        }
+        if let Some((separator, _)) = separator {
+            commands.push(Command {
+                text: &text[start..i],
+                feeds_a_pipe: separator == "|",
+            });
+            start = next;
+        }
+        i = next;
+    }
+    commands.push(Command {
+        text: &text[start..],
+        feeds_a_pipe: false,
+    });
+    Some(commands)
+}
+
+fn separator_at(bytes: &[u8], i: usize) -> Option<(&'static str, usize)> {
+    match (bytes[i], bytes.get(i + 1)) {
+        (b'&', Some(b'&')) => Some(("&&", 2)),
+        (b'|', Some(b'|')) => Some(("||", 2)),
+        (b'|', Some(b'&')) => Some(("|", 2)),
+        (b'&', Some(b'>')) => None,
+        (b'&', _) if operator_char_before(bytes, i, b"<>") => None,
+        (b'|', _) if clobber_bar(bytes, i) => None,
+        (b'&', _) => Some(("&", 1)),
+        (b'|', _) => Some(("|", 1)),
+        (b';', _) | (b'\n', _) => Some((";", 1)),
+        _ => None,
+    }
 }
 
 // Never fails: what cannot be followed is read on as plain text, so the
@@ -445,19 +528,7 @@ pub(crate) fn lenient_words(text: &str) -> Vec<String> {
             continue;
         }
         if level {
-            let separator = match (b, bytes.get(i + 1)) {
-                (b'&', Some(b'&')) => Some(("&&", 2)),
-                (b'|', Some(b'|')) => Some(("||", 2)),
-                (b'|', Some(b'&')) => Some(("|", 2)),
-                (b'&', Some(b'>')) => None,
-                (b'&', _) if operator_char_before(bytes, i, b"<>") => None,
-                (b'|', _) if clobber_bar(bytes, i) => None,
-                (b'&', _) => Some(("&", 1)),
-                (b'|', _) => Some(("|", 1)),
-                (b';', _) | (b'\n', _) => Some((";", 1)),
-                _ => None,
-            };
-            if let Some((separator, len)) = separator {
+            if let Some((separator, len)) = separator_at(bytes, i) {
                 finish(&mut word, &mut words);
                 words.push(separator.to_string());
                 tracker.step(bytes, i);
@@ -588,8 +659,8 @@ fn body_lines_as_commands(
             lines.push(line);
             at = after;
         }
-        // Not to the end of the text when the delimiter never comes: a heredoc
-        // set aside as data has left its operator and no body.
+        // Not to the end of the text when the delimiter never comes: that would
+        // hide every line after it.
         let Some(after) = closed else { continue };
         for line in lines {
             words.extend(lenient_words(line));
@@ -600,12 +671,7 @@ fn body_lines_as_commands(
     pos
 }
 
-// Moved, not removed: a stdin redirection on a shell after a pipe would go,
-// and `x | bash < f` would read as a pipe into a shell.
-pub(crate) fn redirects_moved_to_the_end(text: &str, shell: Shell) -> Cow<'_, str> {
-    if !text.contains(['<', '>']) {
-        return Cow::Borrowed(text);
-    }
+fn simple_commands(text: &str, shell: Shell) -> Vec<SimpleCommand> {
     let bytes = text.as_bytes();
     let mut tracker = Tracker::new();
     let mut nested: Vec<Pending> = Vec::new();
@@ -711,6 +777,52 @@ pub(crate) fn redirects_moved_to_the_end(text: &str, shell: Shell) -> Cow<'_, st
     }
     current.end = bytes.len();
     commands.push(current);
+    commands
+}
+
+pub(crate) fn without_redirects(text: &str, shell: Shell) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut pos = 0;
+    for redirect in simple_commands(text, shell)
+        .iter()
+        .flat_map(|command| &command.redirects)
+    {
+        out.push_str(&text[pos..redirect.start]);
+        pos = redirect.end;
+    }
+    out.push_str(&text[pos..]);
+    out
+}
+
+// Not the word splitter's words: it ends one at each blank inside a `$(…)` or
+// `${…}` too, and takes the quotes off. Nor at a `\r`: to the shells it is a
+// letter.
+pub(crate) fn words_as_written(text: &str) -> Vec<&str> {
+    let bytes = text.as_bytes();
+    let mut tracker = Tracker::new();
+    let mut words = Vec::new();
+    let mut begin = None;
+    let mut i = 0;
+    while i < bytes.len() {
+        let blank = tracker.top().is_none() && matches!(bytes[i], b' ' | b'\t');
+        if blank {
+            words.extend(begin.take().map(|begin| &text[begin..i]));
+        } else {
+            begin.get_or_insert(i);
+        }
+        i = step_end(tracker.step(bytes, i), i);
+    }
+    words.extend(begin.map(|begin| &text[begin..]));
+    words
+}
+
+// Moved, not removed: a stdin redirection on a shell after a pipe would go,
+// and `x | bash < f` would read as a pipe into a shell.
+pub(crate) fn redirects_moved_to_the_end(text: &str, shell: Shell) -> Cow<'_, str> {
+    if !text.contains(['<', '>']) {
+        return Cow::Borrowed(text);
+    }
+    let commands = simple_commands(text, shell);
     if !commands.iter().any(SimpleCommand::moves) {
         return Cow::Borrowed(text);
     }
@@ -770,6 +882,19 @@ fn step_end(step: Step, i: usize) -> usize {
         Step::Heredoc | Step::NestedHeredoc | Step::Continuation => i + 2,
         Step::TopNewline | Step::Unbalanced => i + 1,
     }
+}
+
+fn ends_in_a_descriptor(before: &[u8]) -> bool {
+    let start = before
+        .iter()
+        .enumerate()
+        .rposition(|(at, c)| match c {
+            // Not a word's end after a `\`: the shell joins the two lines.
+            b'\n' => at == 0 || before[at - 1] != b'\\',
+            c => b" \t;&|<>()".contains(c),
+        })
+        .map_or(0, |at| at + 1);
+    is_io_number(&before[start..])
 }
 
 fn is_io_number(word: &[u8]) -> bool {
@@ -1053,6 +1178,8 @@ fn read_bodies(
             };
             if compared == heredoc.delimiter {
                 found.push(Heredoc {
+                    quoted: heredoc.quoted,
+                    to_stdin: !ends_in_a_descriptor(&text.as_bytes()[..heredoc.operator.start]),
                     operator: heredoc.operator,
                     body: body_start..after,
                 });

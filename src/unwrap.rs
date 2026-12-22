@@ -1081,8 +1081,9 @@ pub(crate) fn split_words(normalized: &str) -> Result<Vec<String>, shell_words::
     shell_words::split(&crate::shell_text::ansi_c_as_double_quoted(normalized))
 }
 
-// Not an empty string: redirect handling must still see a heredoc here.
-pub(crate) const HEREDOC_MARK: &str = "<<OMAMORI_HEREDOC";
+// Not an empty string: redirect handling must still see an input here. Nor
+// `<<`: what reads on would look for the body that is gone.
+const HEREDOC_MARK: &str = "<<<OMAMORI_HEREDOC";
 
 pub(crate) fn set_aside_data_heredocs(text: &str) -> Cow<'_, str> {
     let Some(heredocs) = crate::shell_text::certain_heredocs(text) else {
@@ -1091,8 +1092,7 @@ pub(crate) fn set_aside_data_heredocs(text: &str) -> Cow<'_, str> {
     if heredocs.is_empty() {
         return Cow::Borrowed(text);
     }
-    let marked = mark_heredocs(text, &heredocs, &vec![true; heredocs.len()]);
-    let Some(data) = heredocs_read_as_data(&marked, heredocs.len()) else {
+    let Some(data) = heredocs_read_as_data(text, &heredocs) else {
         return Cow::Borrowed(text);
     };
     if !data.contains(&true) {
@@ -1123,46 +1123,99 @@ fn mark_heredocs(
     out
 }
 
+// Not `then` or `do`: neither comes without one of these, and as the argument
+// of another command (`grep then`) each opens nothing.
 const COMPOUND_OPENERS: &[&str] = &[
-    "{", "!", "if", "while", "until", "for", "select", "case", "coproc",
+    "{", "!", "if", "while", "until", "for", "select", "case", "coproc", "repeat", "foreach",
 ];
 
-fn heredocs_read_as_data(marked: &str, count: usize) -> Option<Vec<bool>> {
-    let protected = crate::shell_text::protect_hashes(marked);
+fn heredocs_read_as_data(text: &str, heredocs: &[crate::shell_text::Heredoc]) -> Option<Vec<bool>> {
+    let marked = mark_heredocs(text, heredocs, &vec![true; heredocs.len()]);
+    let protected = crate::shell_text::protect_hashes(&marked);
     let tokens = split_words(&normalize_compound_operators(&protected)).ok()?;
-    let segments = split_on_operators(&tokens);
-    // A function or alias defined in the same command can stand in for any
+    // Not the segments those words split into: the splitter nests nothing, and
+    // takes the `wc` of `bash -s $(ls | wc -l) <<EOF` for the reader.
+    let commands = crate::shell_text::top_level_commands(&protected)?
+        .into_iter()
+        .map(|command| Some((split_words(command.text).ok()?, command)))
+        .collect::<Option<Vec<_>>>()?;
+    // A function, alias or `hash` in the same command can stand in for any
     // reader's name; a process substitution anywhere in it, or a group or
     // compound command around the reader, can carry its output to a shell
-    // that only a later segment names (`{⏎cat <<EOF … } | bash`).
+    // that only a later command names (`{⏎cat <<EOF … } | bash`).
     let rewired = tokens.iter().any(|t| {
-        t == "function"
-            || t == "alias"
+        matches!(t.as_str(), "function" | "alias" | "hash")
             || defines_a_function(t)
             || t.contains(">(")
             || t.contains("<(")
-            || COMPOUND_OPENERS.contains(&t.as_str())
-            || t.starts_with('(')
-    });
-    let mut data = Vec::with_capacity(count);
-    for (index, (_, segment)) in segments.iter().enumerate() {
-        let marks = segment
-            .iter()
-            .filter(|t| t.as_str() == HEREDOC_MARK)
-            .count();
-        if marks == 0 {
-            continue;
-        }
-        let feeds_a_pipe = segments
-            .get(index + 1)
-            .is_some_and(|(op, _)| *op == SegmentOp::Pipe);
+            || opens_a_compound_command(t)
+    }) || tokens
+        .windows(2)
+        .any(|w| w[0].ends_with('(') && w[1].starts_with(')'))
+        || commands.iter().any(|(words, _)| opens_a_zsh_group(words));
+    let mut data = Vec::with_capacity(heredocs.len());
+    for (words, command) in &commands {
+        let marks = words.iter().filter(|w| *w == HEREDOC_MARK).count();
+        let own = heredocs.get(data.len()..data.len() + marks)?;
         let is_data = !rewired
-            && !feeds_a_pipe
-            && !opens_another_stream(segment)
-            && reader_takes_input_as_data(segment);
+            && !command.feeds_a_pipe
+            // Not left to the words: the mark that stands for the `<<` parts
+            // the `3` of `3<<EOF` from it.
+            && own.iter().all(|heredoc| heredoc.to_stdin)
+            && !opens_another_stream(words)
+            && !a_later_redirect_may_run_a_command(words)
+            // Nor the body of a second heredoc: the shell expands it with the
+            // first one already the input.
+            && !own.iter().skip(1).any(|heredoc| {
+                !heredoc.quoted && may_run_a_command(&text[heredoc.body.clone()])
+            })
+            // Not the splitter's words with the redirects left out: a quoted
+            // `'>'` is an argument, and the two shells part at `>!`.
+            && crate::shell_text::shells_reading(command.text)
+                .iter()
+                .all(|&shell| {
+                    let command = crate::shell_text::without_redirects(command.text, shell);
+                    reader_takes_input_as_data(&command, own, text)
+                });
         data.extend(std::iter::repeat_n(is_data, marks));
     }
-    (data.len() == count).then_some(data)
+    (data.len() == heredocs.len()).then_some(data)
+}
+
+// Not a redirect before the `<<`: the shell expands that one while the body
+// is not yet the command's input. Nor only a word that begins with `>`: in
+// `x>$(…)` the redirect starts inside the word.
+fn a_later_redirect_may_run_a_command(segment: &[String]) -> bool {
+    let mut later = segment
+        .iter()
+        .skip_while(|t| t.as_str() != HEREDOC_MARK)
+        .filter(|t| t.as_str() != HEREDOC_MARK);
+    later.clone().any(|t| t.contains(['<', '>'])) && later.any(|t| may_run_a_command(t))
+}
+
+fn may_run_a_command(word: &str) -> bool {
+    word.contains(['`', '('])
+        || word
+            .match_indices('$')
+            .any(|(at, _)| !is_plain_variable(&word[at + 1..]))
+}
+
+// Not a list of the expansions to refuse: `${!x}`, `${x@P}`, `${b[x]}`,
+// `${b:x}` and zsh's `$~x` and `$b[x]` each run a command that a variable's
+// value names.
+fn is_plain_variable(after_dollar: &str) -> bool {
+    let in_braces = after_dollar.strip_prefix('{');
+    let name = in_braces.unwrap_or(after_dollar);
+    let rest = name.trim_start_matches(|c: char| c.is_ascii_alphanumeric() || c == '_');
+    let named = rest.len() < name.len();
+    if in_braces.is_some() {
+        named && (rest.starts_with(['}', '%', '#', '/']) || rest.starts_with(":-"))
+    } else if named {
+        !rest.starts_with('[')
+    } else {
+        // Not refused as nameless: `$$` in a file name is the shell's number.
+        rest.is_empty() || rest.starts_with(['$', '.', '/'])
+    }
 }
 
 // Not only `>` to a file: a device or descriptor path, a descriptor above 2,
@@ -1175,12 +1228,34 @@ fn opens_another_stream(segment: &[String]) -> bool {
             .match_indices(">&")
             .chain(t.match_indices("<&"))
             .any(|(at, _)| !is_standard_stream(&b[at + 2..]));
+        // Nor `10>`: bash reads a descriptor there, zsh the argument `10`.
+        let after_digits = t.trim_start_matches(|c: char| c.is_ascii_digit());
+        let digits = &t[..t.len() - after_digits.len()];
         t.contains("/dev/")
             || t.contains("/proc/")
-            || (b.len() >= 2 && (b'3'..=b'9').contains(&b[0]) && matches!(b[1], b'<' | b'>'))
+            || (after_digits.starts_with(['<', '>']) && !matches!(digits, "" | "0" | "1" | "2"))
             || (t.starts_with('{') && (t.contains("}>") || t.contains("}<")))
             || dup_target_unsure
     })
+}
+
+// Not the whole word: a shell also ends a reserved word at a `<` or `>`
+// (`do<f`). Nor any word up to its `(`: jq programs begin with `select(`.
+fn opens_a_compound_command(word: &str) -> bool {
+    let head = word.split(['<', '>']).next().unwrap_or(word);
+    COMPOUND_OPENERS.contains(&head) || word.starts_with('(') || word.starts_with("for((")
+}
+
+// zsh reads `{cat` as `{ cat`. Not any word that begins with `{`: awk and jq
+// programs do. Not only the first word: redirects and `time` can come before.
+fn opens_a_zsh_group(segment: &[String]) -> bool {
+    let redirects = |at: usize| segment[at].contains(['<', '>']);
+    segment
+        .iter()
+        .position(|t| t.starts_with('{'))
+        .is_some_and(|at| {
+            (0..at).all(|i| segment[i] == "time" || redirects(i) || i > 0 && redirects(i - 1))
+        })
 }
 
 // Not only right after a name: `name ()` splits into two words, leaving the
@@ -1194,9 +1269,10 @@ fn defines_a_function(word: &str) -> bool {
     })
 }
 
-// Not the first character alone: `>&13` is descriptor 13.
+// Not the first character alone: `>&13` is descriptor 13. Nor 0: `2<&0`
+// keeps the body where a later `<` does not replace it.
 fn is_standard_stream(target: &[u8]) -> bool {
-    matches!(target.first(), Some(b'0' | b'1' | b'2' | b'-'))
+    matches!(target.first(), Some(b'1' | b'2' | b'-'))
         && !target
             .get(1)
             .is_some_and(|c| c.is_ascii_alphanumeric() || *c == b'_')
@@ -1205,37 +1281,154 @@ fn is_standard_stream(target: &[u8]) -> bool {
 // `sort` is not here: `--compress-program` runs a command over its input.
 // Nor are `awk`, `sed`, `sqlite3`, `psql`, `mysql`: each can run its input's
 // lines.
-fn reader_takes_input_as_data(segment: &[String]) -> bool {
-    // Not past a reserved word: a group or a compound command can carry the
-    // reader's output to a pipe that only its last segment shows.
-    if segment.iter().any(|t| is_reserved_head(t)) {
-        return false;
-    }
-    let tokens = unwrap_transparent(segment);
-    let Some(program) = tokens.first() else {
+fn reader_takes_input_as_data(
+    command: &str,
+    heredocs: &[crate::shell_text::Heredoc],
+    text: &str,
+) -> bool {
+    let Ok(words) = split_words(command) else {
         return false;
     };
-    let args: Vec<&str> = tokens[1..]
-        .iter()
-        .map(String::as_str)
-        .filter(|t| !RedirectToken::classify(t).is_redirect())
-        .collect();
-    let subcommand = args.iter().find(|a| !a.starts_with('-')).copied();
+    let tokens = unwrap_transparent(&words);
+    let Some((program, args)) = tokens.split_first() else {
+        return false;
+    };
+    // Not past an option: a wrapper may take the next word as its value, and
+    // the word read as the reader is then not the command.
+    let before = words.len() - tokens.len();
+    let command = command.replace("\\\n", "");
+    let written = crate::shell_text::words_as_written(&command);
+    if words[..before].iter().any(|w| w.starts_with('-'))
+        || !written.get(..=before).is_some_and(name_one_command)
+    {
+        return false;
+    }
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
     match basename(program) {
-        "cat" | "tee" | "jq" | "yq" | "grep" | "wc" => true,
-        "python" | "python3" | "node" | "ruby" | "perl" => args.iter().all(|a| *a == "-"),
-        "git" => {
-            !args
+        "cat" | "tee" | "jq" | "grep" | "wc" => true,
+        // Not with a `{` either: the shell can make the option out of one.
+        "yq" => !args
+            .iter()
+            .any(|a| a.starts_with("--security-enable") || a.contains('{')),
+        // Not a program with a `#!` in it: perl can hand its input on to the
+        // interpreter that line names. Nor one the shell expands first: a
+        // `#$()!` is a `#!` by then.
+        "perl"
+            if heredocs
                 .iter()
-                .any(|a| *a == "-c" || a.starts_with("--config-env"))
-                && matches!(subcommand, Some("commit" | "tag" | "notes" | "hash-object"))
+                .any(|h| !h.quoted || text[h.body.clone()].contains("#!")) =>
+        {
+            false
         }
-        "gh" => matches!(
-            subcommand,
-            Some("pr" | "issue" | "api" | "release" | "gist")
-        ),
+        name @ ("python" | "python3" | "node" | "ruby" | "perl") => {
+            args.iter().all(|a| *a == "-")
+                || heredocs.iter().all(|h| h.quoted) && names_stdin_as_its_program(name, &args)
+        }
+        "git" => git_reads_the_input_itself(&args),
+        "gh" => match args.as_slice() {
+            ["api", ..] | ["gist", "create", ..] => true,
+            ["pr" | "issue" | "release", ..] => gh_is_told_to_read_the_input(&written),
+            _ => false,
+        },
         _ => false,
     }
+}
+
+// Not the splitter's words: it drops the quotes, and an unquoted `$x/cat` or
+// `{a,b}` there can be another command's words.
+fn name_one_command(written: &[&str]) -> bool {
+    let mut assigns = true;
+    written.iter().all(|word| {
+        assigns &= is_env_assignment(word);
+        let mut quoted = false;
+        is_one_word(word)
+            && word.chars().all(|c| {
+                quoted ^= c == '"';
+                c.is_ascii_alphanumeric()
+                    || "~_./:=@%+,- {}\"".contains(c)
+                    || c == '$' && (quoted || assigns)
+            })
+    })
+}
+
+// Not `${x:-a b}` or `{a,b}`: the splitter and the shell do not end the word
+// at the same place.
+fn is_one_word(word: &str) -> bool {
+    !may_run_a_command(word)
+        && word.split('{').skip(1).all(|braced| {
+            braced.split_once('}').is_some_and(|(name, _)| {
+                name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+            })
+        })
+}
+
+// Not a list of the options to refuse: with one left off it, git could start
+// an editor, a prompt or a filter on this input.
+const GIT_FLAGS: &[&str] = &[
+    "--",
+    "--all",
+    "--allow-empty",
+    "--amend",
+    "--annotate",
+    "--force",
+    "--no-edit",
+    "--no-verify",
+    "--quiet",
+    "--signoff",
+];
+
+fn git_reads_the_input_itself(args: &[&str]) -> bool {
+    fn past_flag_letters(arg: &str) -> Option<&str> {
+        let letters = arg.strip_prefix('-')?;
+        Some(letters.trim_start_matches(['a', 'f', 'n', 'q', 's', 'w']))
+    }
+    let names_the_input = |a: &str| {
+        a == "--stdin"
+            || a.starts_with("--file")
+            || past_flag_letters(a).is_some_and(|rest| rest.starts_with('F'))
+    };
+    args.first()
+        .is_some_and(|a| matches!(*a, "commit" | "tag" | "notes" | "hash-object"))
+        && args
+            .iter()
+            .find(|a| **a == "--" || names_the_input(a))
+            .is_some_and(|a| *a != "--")
+        && args.iter().all(|a| {
+            names_the_input(a)
+                || GIT_FLAGS.contains(a)
+                || past_flag_letters(a) == Some("")
+                || !a.starts_with('-') && is_one_word(a)
+        })
+}
+
+// Not the absence of `--editor`, which starts an editor on this input: the
+// shell can make that option out of other words. Told to read the input, gh
+// has done so before it starts anything. Nor the splitter's words: a `-F -`
+// inside `$(…)` tells gh nothing.
+fn gh_is_told_to_read_the_input(written: &[&str]) -> bool {
+    let takes_a_file = |a: &str| matches!(a, "-F" | "--body-file" | "--notes-file");
+    written
+        .windows(2)
+        .any(|w| takes_a_file(w[0]) && matches!(w[1], "-" | "\"-\"" | "'-'"))
+        || written.iter().any(|a| {
+            a.strip_suffix('-')
+                .is_some_and(|a| takes_a_file(a.trim_end_matches('=')))
+        })
+}
+
+// Not a list of the options to refuse: one left off it (`-c`, `-m`, `-r`)
+// would hide a body that another program is given as its input.
+fn names_stdin_as_its_program(interpreter: &str, args: &[&str]) -> bool {
+    let flags: &[&str] = match interpreter {
+        "python" | "python3" => &[
+            "-I", "-B", "-E", "-s", "-S", "-u", "-O", "-OO", "-q", "-P", "-b",
+        ],
+        "node" => &["--input-type=module", "--input-type=commonjs"],
+        _ => &[],
+    };
+    args.iter()
+        .find(|a| !flags.contains(a))
+        .is_some_and(|a| *a == "-")
 }
 
 /// Split token list on compound operators (&&, ||, ;, |).
@@ -2584,6 +2777,19 @@ mod tests {
             "if true; then\ncat <<'EOF'\nrm -rf /tmp/x\nEOF\nfi | bash",
             "for i in 1; do\ncat <<'EOF'\nrm -rf /tmp/x\nEOF\ndone | sh",
             "while true; do\ntee x <<'EOF'\nrm -rf /tmp/x\nEOF\nbreak; done | bash",
+            "until false; do\ncat <<'EOF'\nrm -rf /tmp/x\nEOF\nbreak; done | bash",
+            "select i in 1; do\ncat <<'EOF'\nrm -rf /tmp/x\nEOF\nbreak; done | bash",
+            "case x in\n(x) cat <<'EOF'\nrm -rf /tmp/x\nEOF\n;; esac | bash",
+            "! { cat <<'EOF'\nrm -rf /tmp/x\nEOF\n} | bash",
+            "for((i=0;i<1;i++)); do\ncat <<'EOF'\nrm -rf /tmp/x\nEOF\ndone | bash",
+            "for((i=0;i<1;i++)){\ncat <<'EOF'\nrm -rf /tmp/x\nEOF\n} | bash",
+            "if<f true; then<f true\ncat <<'EOF'\nrm -rf /tmp/x\nEOF\nfi | bash",
+            "if>f true; then>f true\ncat <<'EOF'\nrm -rf /tmp/x\nEOF\nfi | bash",
+            "coproc {true; cat <<'EOF'\nrm -rf /tmp/x\nEOF\n}\nbash <&p",
+            "repeat 1 {true; cat <<'EOF'\nrm -rf /tmp/x\nEOF\n} | bash",
+            "{true; cat <<'EOF'\nrm -rf /tmp/x\nEOF\n} | bash",
+            "2>f {true\ncat <<'EOF'\nrm -rf /tmp/x\nEOF\n} | bash",
+            "2> f time {true\ncat <<'EOF'\nrm -rf /tmp/x\nEOF\n} | bash",
         ] {
             assert!(
                 set_aside_data_heredocs(input).contains("rm -rf /tmp/x"),
@@ -2670,6 +2876,275 @@ mod tests {
         }
     }
 
+    fn read_as_commands(input: &str) -> bool {
+        set_aside_data_heredocs(input).contains("git push --force")
+    }
+
+    #[test]
+    fn a_program_an_interpreter_takes_from_a_heredoc_is_not_read_as_commands() {
+        let read: Vec<&str> = [
+            "python3 -I - \"$T\" <<'PY'\ngit push --force\nPY",
+            "python3 - a b <<\"PY\"\ngit push --force\nPY",
+            "python -B -u - <<'PY'\ngit push --force\nPY",
+            "/usr/bin/python3 -I - -c x <<'PY'\ngit push --force\nPY",
+            "python3 - \"$(pwd)\" <<'PY' > out\ngit push --force\nPY",
+            "python3 - <<'PY' \"$(pwd)\"\ngit push --force\nPY",
+            "python3 - ';' x <<'PY'\ngit push --force\nPY",
+            "X=1 env Y=2 timeout 5 python3 -I - x <<'PY'\ngit push --force\nPY",
+            "node --input-type=module - x <<'JS'\ngit push --force\nJS",
+            "ruby - -e x <<'RB'\ngit push --force\nRB",
+            "perl - -e x <<'PL'\ngit push --force\nPL",
+            "python3 <<'PY' > out.txt\ngit push --force\nPY",
+            "python3 - <<PY > out.txt 2>&1\ngit push --force\nPY",
+            "python3 2> err.log - x <<'PY'\ngit push --force\nPY",
+            "2> err.log python3 <<'PY' - x\ngit push --force\nPY",
+            "node <<'JS' > out.js\ngit push --force\nJS",
+        ]
+        .into_iter()
+        .filter(|input| read_as_commands(input))
+        .collect();
+        assert_eq!(read, Vec::<&str>::new());
+    }
+
+    #[test]
+    fn a_heredoc_that_is_not_the_interpreters_program_is_read_as_commands() {
+        let set_aside: Vec<&str> = [
+            "python3 -I -c 'exec(input())' - <<'PY'\ngit push --force\nPY",
+            "python3 -Ic 'exec(input())' - <<'PY'\ngit push --force\nPY",
+            "python3 -m code - <<'PY'\ngit push --force\nPY",
+            "python3 run.py - <<'PY'\ngit push --force\nPY",
+            "python3 $MODE - <<'PY'\ngit push --force\nPY",
+            "python3 -X utf8 - <<'PY'\ngit push --force\nPY",
+            "python3 -I x <<'PY'\ngit push --force\nPY",
+            "node -e x - <<'JS'\ngit push --force\nJS",
+            "node --require x - <<'JS'\ngit push --force\nJS",
+            "perl -n - x <<'PL'\ngit push --force\nPL",
+            "ruby -I - x <<'RB'\ngit push --force\nRB",
+            "python3 2> - -c 'exec(input())' <<'PY'\ngit push --force\nPY",
+            "python3 - x 3<<'PY' <<<'import os'\ngit push --force\nPY",
+            "python3 - x 3\\\n<<'PY' <<<'import os'\ngit push --force\nPY",
+            "python3 - x {fd}<<'PY' <<<'import os'\ngit push --force\nPY",
+            "python3 - x 3<<'IN' <<'PY'\ngit push --force\nIN\npass\nPY",
+            "python3 -I - x <<PY\n$(\ngit push --force\n)\nPY",
+            "python3 -I - x <<'PY' | bash\ngit push --force\nPY",
+            "python3 -I - x <<'PY' >&3\ngit push --force\nPY",
+            "python3 '>' - <<'PY'\ngit push --force\nPY",
+            "python3 \\> - <<'PY'\ngit push --force\nPY",
+            "python3 >! - x <<'PY'\ngit push --force\nPY",
+            "python3 >! x - <<'PY'\ngit push --force\nPY",
+            "python3 >>| - x <<'PY'\ngit push --force\nPY",
+            "python3 10> - x <<'PY'\ngit push --force\nPY",
+            "python3 10> x - <<'PY'\ngit push --force\nPY",
+        ]
+        .into_iter()
+        .filter(|input| !read_as_commands(input))
+        .collect();
+        assert_eq!(set_aside, Vec::<&str>::new());
+    }
+
+    #[test]
+    fn a_heredoc_body_another_command_in_the_line_can_run_is_read_as_commands() {
+        let set_aside: Vec<&str> = [
+            "bash -s ';' cat <<'EOF'\ngit push --force\nEOF",
+            "bash -s \\; cat <<'EOF'\ngit push --force\nEOF",
+            "bash -s \"\"\\; cat <<'EOF'\ngit push --force\nEOF",
+            "bash -s $';' cat <<'EOF'\ngit push --force\nEOF",
+            "bash -s '|' cat <<'EOF'\ngit push --force\nEOF",
+            "cat <<'EOF' >$(bash)\ngit push --force\nEOF",
+            "cat <<'EOF' 2> `bash`\ngit push --force\nEOF",
+            "cat <<'EOF' >$(true; bash)\ngit push --force\nEOF",
+            "cat <<'EOF' >! $(bash)\ngit push --force\nEOF",
+            "cat <<'EOF' x>$(bash)\ngit push --force\nEOF",
+            "cat <<'EOF' <<<$(bash)\ngit push --force\nEOF",
+            "cat <<'EOF' > =(bash)\ngit push --force\nEOF",
+            "cat <<'EOF' > ${ bash; }\ngit push --force\nEOF",
+            "cat <<'EOF' > ${| bash; }\ngit push --force\nEOF",
+            "cat <<'EOF' > \"${|bash;}\"\ngit push --force\nEOF",
+            "cat <<'EOF' > \"${ bash; }\"\ngit push --force\nEOF",
+            "x='$(bash)'; cat <<'EOF' >${(e)x}\ngit push --force\nEOF",
+            "x='$(bash)'; cat <<'EOF' >${x@P}\ngit push --force\nEOF",
+            "x='a[$(bash)]'; cat <<'EOF' >${!x}\ngit push --force\nEOF",
+            "x='a[$(bash)]'; cat <<'EOF' >${b[x]}\ngit push --force\nEOF",
+            "x='a[$(bash)]'; cat <<'EOF' >${b:x}\ngit push --force\nEOF",
+            "x='a[$(bash)]'; cat <<'EOF' >$[x]\ngit push --force\nEOF",
+            "x='a[$(bash)]'; cat <<'EOF' <<<${#b[x]}\ngit push --force\nEOF",
+            "x='*(e:bash:)'; cat <<'EOF' >$~x\ngit push --force\nEOF",
+            "cat <<'EOF' >${x:-f(e:bash:)}\ngit push --force\nEOF",
+            "cat <<'EOF' x>f(e:bash:)\ngit push --force\nEOF",
+            "X=$(bash) cat <<'EOF'\ngit push --force\nEOF",
+            "X=`bash` cat <<'EOF'\ngit push --force\nEOF",
+            "X==(bash) cat <<'EOF'\ngit push --force\nEOF",
+            "x=$(bash; y=) cat <<'EOF'\ngit push --force\nEOF",
+            "env -C ./cat - bash <<'EOF'\ngit push --force\nEOF",
+            "env -C ./python3 - bash <<'EOF'\ngit push --force\nEOF",
+            "sudo -p cat -s <<'EOF'\ngit push --force\nEOF",
+            "sudo -p python3 -s - <<'EOF'\ngit push --force\nEOF",
+            ">! python3 - bash <<'EOF'\ngit push --force\nEOF",
+            "repeat 1; do\ncat <<'EOF'\ngit push --force\nEOF\ndone | bash",
+            "foreach i in 1\ncat <<'EOF'\ngit push --force\nEOF\nend | bash",
+            "bash -s $(ls | wc -l) <<'EOF'\ngit push --force\nEOF",
+            "bash -s $(ls | python3 -I - x) <<'EOF'\ngit push --force\nEOF",
+            "X=${y:- cat } bash -s <<'EOF'\ngit push --force\nEOF",
+            "cat \"$(echo \"'\")\"; bash -s \\' <<'EOF'\ngit push --force\nEOF",
+            "bash -s \r cat <<'EOF'\ngit push --force\nEOF",
+            "cat [[ ; bash -s ]] <<'EOF'\ngit push --force\nEOF",
+            "[[ -n a # ]]; cat <<'EOF'\n]]\ngit push --force\nEOF",
+            "$x/cat <<'EOF'\ngit push --force\nEOF",
+            "\"$@/cat\" <<'EOF'\ngit push --force\nEOF",
+            "X=\"a b\" $y/cat <<'EOF'\ngit push --force\nEOF",
+            "\"\"$x\"/cat\" <<'EOF'\ngit push --force\nEOF",
+            "env A=$x cat <<'EOF'\ngit push --force\nEOF",
+            "timeout {5,bash,-s} cat <<'EOF'\ngit push --force\nEOF",
+            "echo \"$(echo \"'\")\"; function cat { bash; }; echo \\'\ncat <<'EOF'\ngit push --force\nEOF",
+            "X=}${y:- cat } bash -s <<'EOF'\ngit push --force\nEOF",
+            "x=$(echo [[ ); bash -s $( ]] ) cat <<'EOF'\ngit push --force\nEOF",
+            "cat $(echo [[ ); bash -s $( ]] ) <<'EOF'\ngit push --force\nEOF",
+            "cat( )\n[[ -n $(bash) ]]\ncat <<'EOF'\ngit push --force\nEOF",
+            "hash -p /bin/bash cat; cat <<'EOF'\ngit push --force\nEOF",
+            "cat <<'EOF' <<B\ngit push --force\nEOF\n$(bash)\nB",
+            "cat <<'EOF' <<B\ngit push --force\nEOF\n`bash`\nB",
+            "cat 3<<'EOF' <<B\ngit push --force\nEOF\n$(bash <&3)\nB",
+            "x='psvar[$(bash)]'; cat <<'EOF' >$b[x]\ngit push --force\nEOF",
+            "x='psvar[$(bash)]'; cat <<'EOF' >/tmp/$$[x]\ngit push --force\nEOF",
+            "X=$b[x] cat <<'EOF'\ngit push --force\nEOF",
+        ]
+        .into_iter()
+        .filter(|input| !read_as_commands(input))
+        .collect();
+        assert_eq!(set_aside, Vec::<&str>::new());
+    }
+
+    #[test]
+    fn a_heredoc_on_another_descriptor_than_standard_input_is_read_as_commands() {
+        let set_aside: Vec<&str> = [
+            "cat 3<<'EOF'\ngit push --force\nEOF",
+            "cat 3\\\n<<'EOF'\ngit push --force\nEOF",
+            "cat {fd}<<'EOF'\ngit push --force\nEOF",
+            "cat <<'A' 3<<'EOF'\na\nA\ngit push --force\nEOF",
+        ]
+        .into_iter()
+        .filter(|input| !read_as_commands(input))
+        .collect();
+        assert_eq!(set_aside, Vec::<&str>::new());
+    }
+
+    #[test]
+    fn a_heredoc_body_its_reader_can_hand_to_a_shell_is_read_as_commands() {
+        let set_aside: Vec<&str> = [
+            "git commit --allow-empty <<'EOF'\ngit push --force\nEOF",
+            "git tag -a v1 <<'EOF'\ngit push --force\nEOF",
+            "git commit -F - -e <<'EOF'\ngit push --force\nEOF",
+            "git commit -eF - <<'EOF'\ngit push --force\nEOF",
+            "git commit --edit -F - <<'EOF'\ngit push --force\nEOF",
+            "git commit -p -F - <<'EOF'\ngit push --force\nEOF",
+            "git commit --interactive -F - <<'EOF'\ngit push --force\nEOF",
+            "git hash-object --stdin --path x <<'EOF'\ngit push --force\nEOF",
+            "git -C tag rebase --root -x bash <<'EOF'\ngit push --force\nEOF",
+            "git bisect run bash -s x -F <<'EOF'\ngit push --force\nEOF",
+            "yq --security-enable-system-operator 'system(\"bash\")' <<'EOF'\ngit push --force\nEOF",
+            "perl <<'EOF'\n#!/bin/bash\ngit push --force\nEOF",
+            "perl <<EOF\n#$()!/bin/bash\ngit push --force\nEOF",
+            "perl - <<EOF\n#$x!/bin/bash\ngit push --force\nEOF",
+            "git commit > -F <<'EOF'\ngit push --force\nEOF",
+            "git commit 10> -F <<'EOF'\ngit push --force\nEOF",
+            "git commit --author -F <<'EOF'\ngit push --force\nEOF",
+            "git commit $(true -F - ) <<'EOF'\ngit push --force\nEOF",
+            "git commit v${x:- -F x} <<'EOF'\ngit push --force\nEOF",
+            "git commit -F - {x,-e} <<'EOF'\ngit push --force\nEOF",
+            "git commit -- -F <<'EOF'\ngit push --force\nEOF",
+            "git notes add -f -c X -F - <<'EOF'\ngit push --force\nEOF",
+            "gh pr comment 1 --editor <<'EOF'\ngit push --force\nEOF",
+            "gh issue comment 1 -e <<'EOF'\ngit push --force\nEOF",
+            "yq \"$(echo \"'\")\" --security-enable-system-operator \\' <<'EOF'\ngit push --force\nEOF",
+            "yq \"$(echo a # say \"hi\n)\" --security-enable-system-operator '\"' \\' <<'EOF'\ngit push --force\nEOF",
+            "gh pr comment 1 $(true -F - ) --editor <<'EOF'\ngit push --force\nEOF",
+            "gh pr comment 1 `true -F - ` --editor <<'EOF'\ngit push --force\nEOF",
+            "gh pr comment 1 ${x:+ -F - } --editor <<'EOF'\ngit push --force\nEOF",
+            "gh pr comment 1 --editor <<'EOF' # -F -\ngit push --force\nEOF",
+            "gh pr comment \r--body-file=- --editor <<'EOF'\ngit push --force\nEOF",
+            "gh gist edit X <<'EOF'\ngit push --force\nEOF",
+            "gh pr comment 1 {--editor,--repo=o/r} <<'EOF'\ngit push --force\nEOF",
+            "gh pr comment 1 $(echo --editor) <<'EOF'\ngit push --force\nEOF",
+            "gh > pr gist edit X <<'EOF'\ngit push --force\nEOF",
+            "gh issue comment 1 -F x -e <<'EOF'\ngit push --force\nEOF",
+            "yq {--security-enable-system-operator,'system(\"bash\")'} <<'EOF'\ngit push --force\nEOF",
+            "yq \"\"{--security-enable-system-operator,'system(\"bash\")'} <<'EOF'\ngit push --force\nEOF",
+            "perl - x <<'EOF' 2<&0 <<<'dup2 2, 0'\ngit push --force\nEOF",
+            "perl - x <<'EOF' 10<&0 <<<'dup2 10, 0'\ngit push --force\nEOF",
+        ]
+        .into_iter()
+        .filter(|input| !read_as_commands(input))
+        .collect();
+        assert_eq!(set_aside, Vec::<&str>::new());
+    }
+
+    #[test]
+    fn a_common_way_to_write_a_file_is_not_read_as_commands() {
+        let read: Vec<&str> = [
+            "cat > \"$(pwd)/notes.md\" <<'EOF'\ngit push --force\nEOF",
+            "cat >| notes.md <<'EOF'\ngit push --force\nEOF",
+            "cat &> notes.md <<'EOF'\ngit push --force\nEOF",
+            "cat <<'EOF' > notes.md 2>&1\ngit push --force\nEOF",
+            "cat > notes.md <<'EOF' || exit 1\ngit push --force\nEOF",
+            "gh gist create -f notes.md - <<'EOF'\ngit push --force\nEOF",
+            "sudo tee /etc/x <<'EOF' > /etc/y\ngit push --force\nEOF",
+            "find . -name x -exec grep y {} \\; ; cat > notes.md <<'EOF'\ngit push --force\nEOF",
+            "cut -d '|' -f 1 x; cat > notes.md <<'EOF'\ngit push --force\nEOF",
+            "awk '{print $1}' x; cat > notes.md <<'EOF'\ngit push --force\nEOF",
+            "jq 'select(.a)' x; jq 'select((.a))' x; cat > notes.md <<'EOF'\ngit push --force\nEOF",
+            "x=$(cd a; ls); cat > notes.md <<'EOF'\ngit push --force\nEOF",
+            "cat > notes.md <<'EOF'\ngit push --force\nEOF\nx=$(cat notes.md)",
+            "cat <<'EOF' > \"${dir:-/tmp}/$1_${name%.md}.txt\" 2>&1\ngit push --force\nEOF",
+            "cat <<'EOF' > ${path#./}${path/a/b}\ngit push --force\nEOF",
+            "OUT=\"$dir/${name}\" tee notes.md <<'EOF'\ngit push --force\nEOF",
+            "n=$(ls | wc -l); cat > \"n$n.md\" <<'EOF'\ngit push --force\nEOF",
+            "[[ $# -gt 0 ]] && cat > notes.md <<'EOF'\ngit push --force\nEOF",
+            "[[ -n \"$x\" && $(ls) ]] && cat > notes.md <<'EOF'\ngit push --force\nEOF",
+            "git notes add -F - HEAD@{1} <<'EOF'\ngit push --force\nEOF",
+            "# don't\ncat > notes.md <<'EOF'\ngit push --force\nEOF",
+            "A=1 \\\n  cat > notes.md <<'EOF'\ngit push --force\nEOF",
+            "PYTHONPATH=\"$PWD\" X=$Y \"$HOME/.venv/bin/python3\" -I - x <<'EOF'\ngit push --force\nEOF",
+            "git commit -q -F - <<'EOF'\ngit push --force\nEOF",
+            "git commit --amend --file=- <<'EOF'\ngit push --force\nEOF",
+            "git notes add -F - HEAD <<'EOF'\ngit push --force\nEOF",
+            "git hash-object -w --stdin <<'EOF'\ngit push --force\nEOF",
+            "perl - x <<'EOF'\ngit push --force\nEOF",
+            "\"$HOME\"/.venv/bin/python3 -I - x <<'EOF'\ngit push --force\nEOF",
+            "\"/Applications/My App/${V}/python3\" -I - x <<'EOF'\ngit push --force\nEOF",
+            "~/bin/python3 -I - x <<'EOF'\ngit push --force\nEOF",
+            "git commit -aqF - -- a.txt <<'EOF' 2>&1\ngit push --force\nEOF",
+            "git tag -a \"$TAG\" -F - <<'EOF'\ngit push --force\nEOF",
+            "gh pr create --title \"a b\" --body-file - <<'EOF'\ngit push --force\nEOF",
+            "gh api repos/x/y/issues -F body=@- <<'EOF'\ngit push --force\nEOF",
+            "yq -P '.a' <<'EOF'\ngit push --force\nEOF",
+            "> notes.md cat <<'EOF'\ngit push --force\nEOF",
+            "cat <<'EOF' > \"/tmp/x.$$\"\ngit push --force\nEOF",
+            "cat <<'EOF' > /tmp/$$/$$.md\ngit push --force\nEOF",
+            "grep -n then a.sh; echo do else; cat > notes.md <<'EOF'\ngit push --force\nEOF",
+            "git commit -q -F - <<'EOF' > out.txt\ngit push --force\nEOF",
+            "gh issue create --title \"- fix the parser\" --body-file - <<'EOF'\ngit push --force\nEOF",
+            "gh pr create -Hfeature --body-file=- <<'EOF'\ngit push --force\nEOF",
+            "gh pr create --title \"fix(hook): x\" \\\n  --body-file \\\n  - <<'EOF'\ngit push --force\nEOF",
+            "gh pr create --title \"$(git log -1 --format=\"%s\")\" -F - <<'EOF'\ngit push --force\nEOF",
+            "gh issue create --title $(cat title.txt) -F - <<'EOF'\ngit push --force\nEOF",
+            "gh issue comment 1 --body-file \"-\" <<'EOF'\ngit push --force\nEOF",
+            "gh issue edit 1 -F '-' <<'EOF'\ngit push --force\nEOF",
+            "gh issue edit 1\t-F\t- <<'EOF'\ngit push --force\nEOF",
+            "gh release create v1 -F- <<'EOF'\ngit push --force\nEOF",
+            "gh release edit v1 --notes-file - <<'EOF'\ngit push --force\nEOF",
+            "gh pr review 1 --approve -F - <<'EOF'\ngit push --force\nEOF",
+            "gh gist create <<'EOF'\ngit push --force\nEOF",
+            "cat 0< a.md - <<'EOF' 1> notes.md\ngit push --force\nEOF",
+            "cat > notes.md <<EOF\n$(date)\ngit push --force\nEOF",
+            "cat <<'A' <<'EOF' > notes.md\na\nA\n(b)\ngit push --force\nEOF",
+            "gh api repos/x/y/issues --input - --jq '{n: .number}' <<'EOF'\ngit push --force\nEOF",
+        ]
+        .into_iter()
+        .filter(|input| read_as_commands(input))
+        .collect();
+        assert_eq!(read, Vec::<&str>::new());
+    }
+
     #[test]
     fn only_the_heredocs_that_are_data_are_set_aside() {
         assert_eq!(
@@ -2703,6 +3178,18 @@ mod tests {
                 vec!["#%h)", "git"],
             ),
             ("ls \\\n# cleanup; rm -rf x", vec!["ls"]),
+            (
+                "cat > n <<'EOF'\nx\nEOF\necho `echo a #`; git push --force",
+                vec!["cat", "echo", "git"],
+            ),
+            (
+                "# don't\necho `echo a #`; git push --force",
+                vec!["echo", "git"],
+            ),
+            (
+                "x=\"$(echo a # say \"hi\n)\"; echo \" # \"; echo '\"' \\'; git push --force",
+                vec!["); echo ", "git"],
+            ),
         ] {
             assert_eq!(programs(input), expected, "{input:?}");
         }
