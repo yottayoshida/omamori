@@ -17,6 +17,10 @@ The format is based on Keep a Changelog.
 - For an `rm`, the shim no longer prints the warning "regenerable pattern matched (…) but path could not be resolved": every outcome that is not let through now gives the same reason, so the warning does not fire on each ordinary `rm -rf` that this change judges. Other rules print it as before.
 - `omamori test` reports the unknown-path row as not checked, instead of failing, when it runs inside the user's temporary directory and the sample path exists there.
 
+### Security
+
+- **`serde_json` 1.0.157**, for [RUSTSEC-2026-0649](https://rustsec.org/advisories/RUSTSEC-2026-0649.html), [RUSTSEC-2026-0650](https://rustsec.org/advisories/RUSTSEC-2026-0650.html) and [RUSTSEC-2026-0659](https://rustsec.org/advisories/RUSTSEC-2026-0659.html). None of the three reaches omamori, `1.5.0` included: it builds `serde_json` without the `raw_value` feature and reads no map with `bool` keys. The update is for the dependency audit in CI.
+
 ## [1.5.0] - 2026-10-17
 
 **Summary**: A shell command can no longer edit omamori's own files or read its audit key: the hook now reads where a Bash command writes and which of its words name the audit secret, as it already did for Claude Code's file tools. Commands the hook used to read past are checked like any other — after `time` or a reserved word, inside a subshell, behind a redirection, after a comment line, beside a pipe into a shell — while a heredoc that only writes data no longer trips the rules on its text. `audit verify`, `report` and `doctor` no longer lose a guarded command's audit entry while they walk the log, and `doctor` and `status` report an audit log that cannot be written.
