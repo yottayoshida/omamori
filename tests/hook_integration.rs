@@ -1332,6 +1332,146 @@ const HOOK_DECISION_CASES: &[(&str, Decision, &str)] = &[
         "heredoc-interpreter-program-body-allow",
     ),
     (
+        "python3 -I - \"$T\" <<'PY'\ngit push --force\nPY",
+        Decision::Allow,
+        "heredoc-interpreter-program-with-arguments-allow",
+    ),
+    (
+        "node --input-type=module - x <<'JS'\ngit push --force\nJS",
+        Decision::Allow,
+        "heredoc-node-module-program-allow",
+    ),
+    (
+        "sudo tee notes.md <<'EOF'\ngit push --force\nEOF",
+        Decision::Allow,
+        "heredoc-wrapped-reader-body-allow",
+    ),
+    (
+        "python3 -I -c 'exec(input())' - <<'PY'\ngit push --force\nPY",
+        Decision::Block,
+        "heredoc-interpreter-other-program-body-block",
+    ),
+    (
+        "python3 -I - x <<PY\n$(\ngit push --force\n)\nPY",
+        Decision::Block,
+        "heredoc-interpreter-unquoted-delimiter-body-block",
+    ),
+    (
+        "python3 - x 3<<'PY' <<<'import os'\ngit push --force\nPY",
+        Decision::Block,
+        "heredoc-interpreter-other-descriptor-body-block",
+    ),
+    (
+        "bash -s ';' cat <<'EOF'\ngit push --force\nEOF",
+        Decision::Block,
+        "heredoc-quoted-operator-body-block",
+    ),
+    (
+        "cat <<'EOF' >$(bash)\ngit push --force\nEOF",
+        Decision::Block,
+        "heredoc-redirect-target-substitution-body-block",
+    ),
+    (
+        "x='a[$(bash)]'; cat <<'EOF' >${!x}\ngit push --force\nEOF",
+        Decision::Block,
+        "heredoc-redirect-target-expansion-body-block",
+    ),
+    (
+        "cat <<'EOF' >f(e:bash:)\ngit push --force\nEOF",
+        Decision::Block,
+        "heredoc-redirect-target-zsh-qualifier-body-block",
+    ),
+    (
+        "X=$(bash) cat <<'EOF'\ngit push --force\nEOF",
+        Decision::Block,
+        "heredoc-assignment-substitution-body-block",
+    ),
+    (
+        "env -C ./cat - bash <<'EOF'\ngit push --force\nEOF",
+        Decision::Block,
+        "heredoc-wrapper-option-value-body-block",
+    ),
+    (
+        "repeat 1; do\ncat <<'EOF'\ngit push --force\nEOF\ndone | bash",
+        Decision::Block,
+        "heredoc-zsh-loop-body-block",
+    ),
+    (
+        "for((i=0;i<1;i++)); do\ncat <<'EOF'\ngit push --force\nEOF\ndone | bash",
+        Decision::Block,
+        "heredoc-arithmetic-loop-body-block",
+    ),
+    (
+        "{true; cat <<'EOF'\ngit push --force\nEOF\n} | bash",
+        Decision::Block,
+        "heredoc-zsh-group-body-block",
+    ),
+    (
+        "bash -s $(ls | wc -l) <<'EOF'\ngit push --force\nEOF",
+        Decision::Block,
+        "heredoc-reader-name-in-substitution-body-block",
+    ),
+    (
+        "cat [[ # ]] <<'EOF'\ngit push --force\nEOF",
+        Decision::Block,
+        "heredoc-operator-in-comment-body-block",
+    ),
+    (
+        "$x/cat <<'EOF'\ngit push --force\nEOF",
+        Decision::Block,
+        "heredoc-reader-name-behind-variable-body-block",
+    ),
+    (
+        "git commit --allow-empty <<'EOF'\ngit push --force\nEOF",
+        Decision::Block,
+        "heredoc-git-editor-body-block",
+    ),
+    (
+        "python3 -I - x <<'PY'\npass\nPY\necho \"$(printf \"fix #%s\" 5)\" && git push --force",
+        Decision::Block,
+        "hash-after-heredoc-body-block",
+    ),
+    (
+        "# don't\necho \"$(printf \"fix #%s\" 5)\" && git push --force",
+        Decision::Block,
+        "hash-after-quote-in-comment-block",
+    ),
+    (
+        "\"$HOME/.venv/bin/python3\" -I - x <<'PY'\ngit push --force\nPY",
+        Decision::Allow,
+        "heredoc-interpreter-quoted-path-allow",
+    ),
+    (
+        "git commit -q -F - <<'EOF'\ngit push --force\nEOF",
+        Decision::Allow,
+        "heredoc-git-message-body-allow",
+    ),
+    (
+        "python3 <<'PY' > out.txt\ngit push --force\nPY",
+        Decision::Allow,
+        "heredoc-interpreter-detached-redirect-allow",
+    ),
+    (
+        "gh pr create --title \"- the fix\" --body-file - <<'EOF'\ngit push --force\nEOF",
+        Decision::Allow,
+        "heredoc-gh-body-allow",
+    ),
+    (
+        "cat <<'A' <<B\ngit push --force\nA\n$(bash)\nB",
+        Decision::Block,
+        "heredoc-before-another-with-a-substitution-body-block",
+    ),
+    (
+        "python3 '>' - <<'PY'\ngit push --force\nPY",
+        Decision::Block,
+        "heredoc-quoted-redirect-operator-body-block",
+    ),
+    (
+        "gh pr comment 1 {--editor,--repo=o/r} <<'EOF'\ngit push --force\nEOF",
+        Decision::Block,
+        "heredoc-gh-editor-body-block",
+    ),
+    (
         "cat > notes.md <<'EOF'\nunset CLAUDECODE\nEOF",
         Decision::Allow,
         "heredoc-data-body-env-text-allow",
