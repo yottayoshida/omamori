@@ -6,6 +6,10 @@ The format is based on Keep a Changelog.
 
 ## [Unreleased]
 
+## [1.6.0] - 2026-12-22
+
+**Summary**: A program handed to an interpreter through a heredoc is no longer read as shell commands when a flag or an argument stands beside the `-` (`python3 -I - "$FILE" <<'PY'`). When the PATH shim catches a recursive `rm` whose targets are all below the user's temporary directory, it lets the `rm` run instead of filling the Trash; the hook still blocks an agent's own `rm -rf`. Two kinds of gap are closed: one regenerable target such as `target/` no longer lets the other paths in the same `rm` through, and a heredoc's body is read as commands again in more of the commands where a shell can run it. The second can block a few ordinary commands on the text they carry, as they were through 1.4.0; the forms are listed under Security. `serde_json` is updated for three advisories, none of which reaches omamori.
+
 ### Added
 
 - On macOS, a recursive `rm` caught by a trash rule runs as log-only when everything it removes is below the user's temporary directory (the per-user `/var/folders/…/T` that `mktemp -d` uses), instead of filling the Trash. A process started from an agent session keeps the session's detector variables, so a background helper that cleans up its own `mktemp -d` directory — Codex's update daemon does so on every hourly check — sent each one to the Trash. `/tmp` is not included, `TMPDIR` is not read, and an `rm` rule written to block or move is unaffected. Removals there cannot be recovered from the Trash. ([#616](https://github.com/yottayoshida/omamori/issues/616), [ADR-0026](docs/adr/0026-a-trash-rule-lets-rm-through-inside-the-user-temp-directory.md))
