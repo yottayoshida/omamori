@@ -1070,8 +1070,8 @@ const HOOK_DECISION_CASES: &[(&str, Decision, &str)] = &[
     // Phase 1A verb-based moved to token-level position-aware detection,
     // so quoted body / data flag arguments containing protected verbs
     // (e.g. `gh issue create --body "config disable bug"`) MUST allow.
-    // shell_words::split packs quoted bodies into a single token, so
-    // is_command_position rejects them — verb pattern detector skips.
+    // shell_words::split packs quoted bodies into a single token, which is an
+    // argument and never the command.
     // ----------------------------------------------------------------------
     (
         "gh issue create --body \"config disable bug は v0.10.3 で fix\"",
@@ -2198,6 +2198,121 @@ const HOOK_DECISION_CASES: &[(&str, Decision, &str)] = &[
         "{ echo a; echo b; } > out.txt",
         Decision::Allow,
         "reserved-brace-harmless-allow",
+    ),
+    (
+        "sudo -p x git push --force",
+        Decision::Block,
+        "wrapper-option-value-block",
+    ),
+    (
+        "sudo --prompt x git push --force",
+        Decision::Block,
+        "wrapper-long-option-value-block",
+    ),
+    (
+        "sudo -nu root git push --force",
+        Decision::Block,
+        "wrapper-bundled-option-value-block",
+    ),
+    (
+        "sudo -p '' git push --force",
+        Decision::Block,
+        "wrapper-empty-option-value-block",
+    ),
+    (
+        "sudo A=1 -u root git push --force",
+        Decision::Block,
+        "wrapper-assignment-between-options-block",
+    ),
+    (
+        "env --unset HOME git push --force",
+        Decision::Block,
+        "wrapper-env-as-gnu-reads-it-block",
+    ),
+    (
+        "env --unset git push --force",
+        Decision::Block,
+        "wrapper-env-as-macos-reads-it-block",
+    ),
+    (
+        "sudo -p x env --chdir / timeout -k 5 10 git push --force",
+        Decision::Block,
+        "wrapper-options-nested-block",
+    ),
+    (
+        "sudo -p x $'git' push --force",
+        Decision::Block,
+        "wrapper-option-value-obfuscated-block",
+    ),
+    (
+        "sudo -{n,u} root git push --force",
+        Decision::Block,
+        "wrapper-option-obfuscated-block",
+    ),
+    (
+        "{g..g}it push --force",
+        Decision::Block,
+        "obfuscated-brace-range-block",
+    ),
+    (
+        "env -u HOME -u CLAUDECODE ls",
+        Decision::Block,
+        "env-u-second-option-block",
+    ),
+    (
+        "unset HOME CLAUDECODE",
+        Decision::Block,
+        "unset-second-name-block",
+    ),
+    (
+        "nice env PATH=/usr/bin git status",
+        Decision::Block,
+        "path-override-nested-block",
+    ),
+    (
+        "sudo env \"PATH=$PATH\" git status",
+        Decision::Allow,
+        "path-override-behind-sudo-allow",
+    ),
+    (
+        "env -P /usr/bin git status",
+        Decision::Block,
+        "path-override-env-search-path-block",
+    ),
+    (
+        "sudo -p git push --force",
+        Decision::Allow,
+        "wrapper-option-value-names-command-allow",
+    ),
+    (
+        "sudo -u \"${USER}\" ls",
+        Decision::Allow,
+        "wrapper-option-value-expansion-allow",
+    ),
+    (
+        "exec -a \"-${SHELL##*/}\" ls",
+        Decision::Allow,
+        "wrapper-option-value-with-dash-allow",
+    ),
+    (
+        "# ${VERSION} is next\nls",
+        Decision::Allow,
+        "comment-expansion-allow",
+    ),
+    (
+        "env http{,s}_proxy=x ls",
+        Decision::Allow,
+        "wrapper-assignment-braces-allow",
+    ),
+    (
+        "sudo -U root -l",
+        Decision::Allow,
+        "wrapper-without-command-allow",
+    ),
+    (
+        "command -v git push --force",
+        Decision::Allow,
+        "command-lookup-allow",
     ),
 ];
 

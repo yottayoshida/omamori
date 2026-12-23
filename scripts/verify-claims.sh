@@ -65,7 +65,7 @@ m3_files="src/engine/hook.rs src/engine/shim.rs src/engine/exec.rs src/engine/gu
 #
 # Block-scoped extraction of `jobs.<id>:` keys, reusing the same idiom as
 # check-invariants.sh's function-body/CODEOWNERS-style block scanning
-# (#7/#9/DI-13). A naive `grep -E '^  [a-z-]+:'` would also match
+# (#7/DI-13). A naive `grep -E '^  [a-z-]+:'` would also match
 # `push:`/`pull_request:` (under `on:`) and `contents: read` (under
 # `permissions:`), which sit at the identical 2-space indent as job ids --
 # confirmed against the real file during shape enumeration.

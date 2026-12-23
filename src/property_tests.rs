@@ -34,11 +34,13 @@
 //!
 //!   wrapper ∈ {Direct,
 //!              Sudo, Doas, Pkexec, EnvU,
-//!              Timeout, Nice, Nohup, Command, Exec,
+//!              Timeout, Nice, Nohup, Command, Exec, Time,
+//!              WithOption,
 //!              BashC, PipeBash, PipeEnvS, SourceDevStdin}
 //!     — every entry in `unwrap::TRANSPARENT_WRAPPERS` (sudo / env /
-//!       timeout / nice / nohup / command / exec / doas / pkexec) is
-//!       represented as a `Wrapper::*` variant, plus four shell-launcher
+//!       timeout / nice / nohup / command / exec / doas / pkexec / time) is
+//!       represented as a `Wrapper::*` variant, plus the ones whose options
+//!       take a value given one ([`WRAPPERS_WITH_OPTION`]) and four shell-launcher
 //!       variants closed in PR2 (`bash -c`, pipe-to-bash, env -S
 //!       split-string, source /dev/stdin). The transparent-wrapper subset
 //!       is pinned by [`wrapper_kinds_cover_transparent_wrappers_sot`] so
@@ -306,6 +308,7 @@ enum Wrapper {
     /// `exec <inner>` — POSIX `exec` builtin (replaces shell). SoT entry.
     Exec,
     Time,
+    WithOption(&'static str),
     /// `bash -c "<inner>"` — shell launcher with `-c`.
     BashC,
     /// `echo "<inner>" | bash` — pipe-to-shell, classic v0.9.5 surface.
@@ -325,6 +328,17 @@ const WRAPPER_TRANSPARENT_NAMES: &[&str] = &[
     "sudo", "doas", "pkexec", "env", "timeout", "nice", "nohup", "command", "exec", "time",
 ];
 
+const WRAPPERS_WITH_OPTION: &[&str] = &[
+    "sudo -p x",
+    "doas -u x",
+    "pkexec --user x",
+    "env --chdir x",
+    "timeout -k 5 30",
+    "nice -n 5",
+    "exec -a x",
+    "/usr/bin/time -o x",
+];
+
 fn arb_wrapper() -> impl Strategy<Value = Wrapper> {
     prop_oneof![
         Just(Wrapper::Direct),
@@ -338,6 +352,7 @@ fn arb_wrapper() -> impl Strategy<Value = Wrapper> {
         Just(Wrapper::Command),
         Just(Wrapper::Exec),
         Just(Wrapper::Time),
+        prop::sample::select(WRAPPERS_WITH_OPTION).prop_map(Wrapper::WithOption),
         Just(Wrapper::BashC),
         Just(Wrapper::PipeBash),
         Just(Wrapper::PipeEnvS),
@@ -361,6 +376,7 @@ fn assemble_command(program: &str, args: &[String], wrapper: Wrapper) -> String 
         Wrapper::Command => format!("command {inner}"),
         Wrapper::Exec => format!("exec {inner}"),
         Wrapper::Time => format!("time -p {inner}"),
+        Wrapper::WithOption(wrapper) => format!("{wrapper} {inner}"),
         Wrapper::BashC => format!("bash -c \"{inner}\""),
         Wrapper::PipeBash => format!("echo \"{inner}\" | bash"),
         Wrapper::PipeEnvS => format!("echo \"{inner}\" | env -S 'bash -e'"),
@@ -410,7 +426,10 @@ fn arb_case() -> impl Strategy<Value = Case> {
 /// SoT coverage.
 #[test]
 fn wrapper_kinds_cover_transparent_wrappers_sot() {
-    let mut sot: Vec<&str> = crate::unwrap::TRANSPARENT_WRAPPERS.to_vec();
+    let mut sot: Vec<&str> = crate::unwrap::TRANSPARENT_WRAPPERS
+        .iter()
+        .map(|w| w.name)
+        .collect();
     sot.sort();
 
     let mut covered: Vec<&str> = WRAPPER_TRANSPARENT_NAMES.to_vec();
@@ -471,8 +490,8 @@ fn coverage_matches_default_rules_destructive_set() {
 // ----------------------------------------------------------------------
 
 /// Single-wrapper variants exercise the first iteration of
-/// `unwrap_transparent`'s while-loop (src/unwrap.rs:346) but never test
-/// the recursive peel itself. A regression that breaks transparent-wrapper
+/// `Prefix::read`'s loop but never test one wrapper peeled after
+/// another. A regression that breaks transparent-wrapper
 /// chaining (e.g. an early-return after the first wrapper) would slip
 /// past the 256-case property if every generated case has only one
 /// wrapper.
