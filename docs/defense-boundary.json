@@ -65,7 +65,7 @@
     {
       "id": "shell-wrapper-evasion",
       "category": "caught",
-      "surface": "Shell wrapper evasion (`sudo env bash -c \"rm -rf\"`)",
+      "surface": "Shell wrapper evasion (`sudo env bash -c \"rm -rf\"`, wrapper options and their values included)",
       "layer1": "not covered",
       "layer2": "supported",
       "verified_by": "Hook integration unwrap tests"

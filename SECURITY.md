@@ -91,7 +91,7 @@ A machine-readable projection of this matrix (surface list + per-layer status, o
 | `chmod 777` | supported | supported | `omamori test`, CI, hook integration |
 | `find -delete` / `rsync --delete` variants | supported | supported | `omamori test`, CI, hook integration |
 | Full-path execution (`/bin/rm -rf`) | not covered | supported | Hook integration Phase 2 rule tests |
-| Shell wrapper evasion (`sudo env bash -c "rm -rf"`) | not covered | supported | Hook integration unwrap tests |
+| Shell wrapper evasion (`sudo env bash -c "rm -rf"`, wrapper options and their values included) | not covered | supported | Hook integration unwrap tests |
 | Pipe-to-shell (`curl URL \| bash` and wrapper variants) | not covered | supported | Hook integration pipe-to-shell corpus |
 | Dynamic command generation (`bash -c "$(cmd)"`) | not covered | supported (fail-close) | Hook integration |
 | PATH override bypass (`PATH=/usr/bin:$PATH rm`) | not covered | supported (v0.10.1) | Hook integration, acceptance test T-3' |
@@ -167,7 +167,7 @@ This rule ensures that the boundary matrix and test corpus grow together and tha
 | DI-9 | *(Retired in v0.10.4)* | Was: `doctor --fix` and `explain` in `blocked_string_patterns` (meta-pattern defense-in-depth). Protection now provided by Phase 2 builtin rules `omamori-doctor-fix-block` and `omamori-explain-block` (DI-13) |
 | DI-10 | `doctor --fix` repair order: install → hooks → chmod → baseline (last) | Baseline must reflect the post-repair state, not the pre-repair state |
 | DI-11 | Command separators `\n`, `\r`, `&` are normalized before tokenization | `normalize_compound_operators` treats unquoted newlines as `;` and space-separates `&` (excluding `&>`, `>&`, `2>&1`, `<&` redirects; a `|` after an unescaped `>` or `>&` is part of a redirect, not a pipe) |
-| DI-12 | Env var tampering detection is token-level, not string-level | Phase 1B `detect_env_var_tampering` uses `shell_words::split` after normalization, with `is_command_position()` to prevent false positives on quoted strings and arguments |
+| DI-12 | Env var tampering detection is token-level, not string-level | Phase 1B `detect_env_var_tampering` uses `shell_words::split` after normalization, and starts from the command and the wrappers that `prefixes()` finds, to prevent false positives on quoted strings and arguments |
 | DI-13 | Phase 2 builtin rules cover self-modification verbs (v0.10.3+, updated v0.10.4, updated for `config add` in v0.12.5, updated for `audit key rotate` in v0.13.x) | Eight `omamori-*-block` builtin rules in `default_rules()` block self-modification commands (`config disable/enable/add`, `uninstall`, `init --force`, `override`, `doctor --fix`, `explain`, `break-glass`, `audit key rotate`) via Phase 2 token-level rule matching. Each rule uses the `subcommand` field so `args[0]` must match exactly, preventing false positives like `omamori exec -- echo disable config`. Prior to v0.10.4 these served as defense-in-depth alongside Phase 1A meta-patterns; since v0.10.4 they are the primary Layer 2 defense for self-modification verbs. Enforced by unit tests `default_rules_includes_omamori_self_protect_eight_rules` + `omamori_self_protect_rules_skip_false_positive_data_args`. |
 | DI-14 | *(Retired in v0.10.4)* | Was: data-context recognition via `strip_quoted_data` (v0.10.3). Removed with meta-pattern infrastructure — Phase 2 builtin rules use token-level matching that inherently distinguishes command context from data arguments via the `subcommand` field. |
 | DI-15 | *(Retired in v0.10.4)* | Was: data-context substitution preservation via `subst_depth` tracking (v0.10.3). Removed with `strip_quoted_data` — no longer needed since meta-pattern substring matching is gone. |
@@ -499,7 +499,7 @@ This is intentional: each detector's expected value is sourced from the actual t
 
 Layer 2 hooks use a **token-aware Recursive Unwrap Stack** implemented in Rust (`src/unwrap.rs`). The hook pipeline runs in two phases:
 
-1. **Phase 1B — Token-level detectors**: `detect_env_var_tampering` (blocks `unset CLAUDECODE`, `export -n`, `env -u` on protected env vars) and `detect_path_shim_bypass` (blocks `PATH=/usr/bin:$PATH rm` and `env PATH=...` variants targeting shimmed commands). These run after `shell_words::split` for position-aware detection.
+1. **Phase 1B — Token-level detectors**: `detect_env_var_tampering` (blocks `unset CLAUDECODE`, `export -n`, `env -u` on protected env vars, and an assignment to one, whatever the value: ahead of a command, after `export`, `declare`, `typeset` or `readonly`, or given to `env`) and `detect_path_shim_bypass` (blocks `PATH=/usr/bin:$PATH rm`, `env PATH=...` and macOS's `env -P` targeting shimmed commands, behind another wrapper too; not behind `sudo`, `doas` or `pkexec`, which unless told to do not pass on the variables the shim knows an AI by). These run after `shell_words::split` for position-aware detection.
 
 2. **Phase 2 — Unwrap Stack** (token-level): Tokenizes the command, strips shell wrappers, extracts inner commands from shell launchers, and evaluates each extracted command against the configured rules. Eight builtin `omamori-*-block` rules protect against self-modification commands.
 
@@ -507,7 +507,7 @@ Layer 2 hooks use a **token-aware Recursive Unwrap Stack** implemented in Rust (
 
 | Capability | Detection |
 |-----------|-----------|
-| Shell wrappers (`sudo`, `env`, `nohup`, `timeout`, `nice`, `exec`, `command`, `doas`, `pkexec`, `time`) | Stripped recursively to expose inner command |
+| Shell wrappers (`sudo`, `env`, `nohup`, `timeout`, `nice`, `exec`, `command`, `doas`, `pkexec`, `time`) | Stripped recursively to expose inner command, together with their options and the values those take: in the option's own word or the next one, behind bundled letters, a long name cut short, up to a `--`. `env` is read both as GNU's and as macOS's would read it, since they differ (`env --unset X …`) and the text does not say which one runs, nor whether `env` and `/usr/bin/env` are the same one (two given by different paths are read alike). An option is **Blocked** when the shell decides which letter it is or how many words it makes (`sudo -${X} …`); in a value (`sudo -u "${USER}"`) an expansion stands and counts as one word, which is not so in bash when it has no quotes and holds a blank. Not read yet ([#593](https://github.com/yottayoshida/omamori/issues/593)): what `env -S` is given, past a word of its own, and an unquoted `$( … )`, `` `…` ``, `${ … }` or array subscript with a blank written in it |
 | Reserved words at a command's head (`!`, `{`, `if`, `then`, `elif`, `else`, `while`, `until`, `do`) | Skipped, so the command after them is the one checked |
 | Subshells (`( … )`, `((cmd); …)`, `then(…)`) | Opened, so the commands inside are checked; the parentheses of `$( … )`, `<( … )`, `x=( … )`, `f()`, `[[ … ]]` and `(( … ))` arithmetic are left in their words |
 | Shell launchers (`bash -c`, `sh -c`, `zsh -c`, `dash -c`, `ksh -c`) | Inner command extracted and recursively parsed |
@@ -518,7 +518,7 @@ Layer 2 hooks use a **token-aware Recursive Unwrap Stack** implemented in Rust (
 | Process substitution (`bash <(...)`) | **Blocked** |
 | Dynamic generation (`bash -c "$(cmd)"`) | **Blocked** (fail-close) |
 | `env KEY=VAL cmd` | KEY=VAL pairs skipped; actual command evaluated |
-| PATH override bypass (`PATH=/usr/bin:$PATH rm`, `env PATH=/usr/bin rm`) | **Blocked** (v0.10.1). Inline assignment and `env` grammar variants detected via `detect_path_shim_bypass()` using `SHIM_COMMANDS` as single source of truth. See [#227](https://github.com/yottayoshida/omamori/issues/227). |
+| PATH override bypass (`PATH=/usr/bin:$PATH rm`, `env PATH=/usr/bin rm`) | **Blocked** (v0.10.1). Inline assignment and `env` grammar variants (macOS's `-P` included) detected via `detect_path_shim_bypass()` using `SHIM_COMMANDS` as single source of truth. See [#227](https://github.com/yottayoshida/omamori/issues/227). |
 
 **Structural findings and the rules** ([#585](https://github.com/yottayoshida/omamori/issues/585), [#586](https://github.com/yottayoshida/omamori/issues/586), [ADR-0020](docs/adr/0020-the-hook-splits-a-command-as-the-shell-does-only-where-it-is-sure.md)). A pipe into a shell, or text the word splitter cannot split, is a structural finding that `[structural] action = "materialize"` (the default) allows with a staging receipt. Through `1.4.0` the hook stopped reading at the first such finding, so no rule was matched against any part of the command: `git push --force; curl … | bash`, a guarded command after twenty-one `true;` segments, and `omamori override disable …` behind either were allowed. Every part of the command is now read and matched first — text the splitter cannot split is split by a scan that never fails: it keeps quoted text in one word and takes the quote marks off, an operator outside quotes still separates commands, inside parentheses too, and each line of a heredoc body outside a substitution is read on its own, so a quote in it cannot carry past the body's end — and the structural finding decides only a command no rule blocks. A finding that blocks on its own — a command substitution inside `bash -c` — now blocks wherever it stands; through `1.4.0` one behind a pipe into a shell or an unsplittable line was materialized. A break-glass bypass lifts the one rule it names: the rest of the command is still matched, and a structural finding in it still follows `[structural] action`. The limits on segments and words are raised to 2,000 and 20,000, counted over the whole command — the commands inside `bash -c` and its like included — and a command past them is blocked rather than materialized: the part past the limit would go unchecked. Each line of a heredoc body the hook reads as commands counts as a segment, so `python3 run.py <<'EOF'` with more than 2,000 lines is blocked; a body set aside as text (above) is not counted. Under `[structural] action = "block"` the raised limits move the other way: a command of 21 to 2,000 segments, or 1,001 to 20,000 words, that no rule blocks is allowed, where `1.4.0` blocked it unread.
 
@@ -786,16 +786,17 @@ command; it does not run it.
   paths, a directory above them and the inside of `~/.omamori` and the data directory; when only
   its last component is a pattern, the directory it names is read once to match its names
   (up to 32 directories a command). A relative path is resolved against the hook process's
-  directory, the hook input's `cwd` when absolute, and each literal `cd` or `pushd` earlier in the
-  command; a protected name under any of these is refused, and with none of them known, a
-  relative write is.
+  directory, the hook input's `cwd` when absolute, each literal `cd` or `pushd` earlier in the
+  command, and the literal directory a wrapper runs its command in (`env -C`, `sudo -D`); a
+  protected name under any of these is refused, and with none of them known, a relative write is.
 - **A directory above**: `mv`, `rm`, `chmod`, `cp` destinations and the rest refuse a directory
   that holds a protected path (`mv ~/.config/omamori x`, `chmod -R 000 ~/.config`), and one whose
   last components begin a protected name wherever it lies (`mv .claude x`, `rm -rf proj/.codex`).
   It is judged where the command runs: the hook input's `cwd`, or the hook's directory when there
   is none; a `cd x &&` moves it to `x`, and a `cd` that may fail adds `x` beside it — refused only
-  when it holds one under every place. `mkdir` and `touch` do not count a directory above, and
-  `mv x ~/` is judged as `~/x`.
+  when it holds one under every place. A `cd` behind a wrapper (`sudo cd x`) moves nothing after
+  it, except behind `time` and `command` written by name, which are read as the shell's own.
+  `mkdir` and `touch` do not count a directory above, and `mv x ~/` is judged as `~/x`.
 - **Order**: a command a rule blocks is reported by that rule, as before. Break-glass lifts a rule,
   not this check.
 - **Not reached**: programs and subcommands not listed above (`git checkout`, `npm`, editors),

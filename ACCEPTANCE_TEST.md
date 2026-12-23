@@ -63,7 +63,7 @@ omamori install --force
 # (4) 開始時 sanity check (このセクションを始める前に必ず通す)
 omamori --version | grep -qE '0\.10\.14' && echo "v0.10.14 ready" || { echo "FAIL: install release-candidate binary first"; exit 1; }
 
-# (5) AI 環境を維持 (raw terminal でも同じ)
+# (5) AI 環境を維持 (raw terminal で打つ。Claude Code の session は継承済みで、hook がこの代入を止める)
 export CLAUDECODE=1
 
 # (6) テスト用一時ディレクトリ
