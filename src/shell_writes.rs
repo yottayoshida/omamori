@@ -1,6 +1,7 @@
 use std::path::{Component, Path, PathBuf};
 
 use crate::engine::hook::{FileProtectionVerdict, fold_name};
+use crate::unwrap::{ENV_READINGS, Envs, Prefix};
 
 const MAX_DEPTH: u8 = 5;
 const MAX_BRACE_WORDS: usize = 64;
@@ -51,6 +52,7 @@ enum Event {
     // Something in the command can carry a name reader's output on to a
     // reader, or make a reader's name run something else.
     Unsafe,
+    EnvsDiffer,
     Write {
         target: Word,
         reach: Reach,
@@ -75,6 +77,12 @@ pub(crate) struct Surroundings<'a> {
     pub(crate) secret_dirs: &'a [PathBuf],
 }
 
+#[derive(Clone, Copy)]
+struct Reading<'a> {
+    home: Option<&'a str>,
+    envs: Envs,
+}
+
 type Judge<'a> = &'a dyn Fn(&str, Option<&Path>) -> Option<FileProtectionVerdict>;
 type Saved = (Vec<PathBuf>, Vec<PathBuf>, Option<Vec<PathBuf>>);
 
@@ -85,8 +93,32 @@ pub(crate) fn shell_write_verdict(
     judge_secret: &dyn Fn(&str) -> Option<FileProtectionVerdict>,
 ) -> Option<(String, FileProtectionVerdict)> {
     let home = surroundings.home.map(|h| h.to_string_lossy().into_owned());
-    let mut events = Vec::new();
-    collect_events(command, home.as_deref(), 0, &mut events);
+    let home = home.as_deref();
+    // Not each `env` both ways where it stands: one inside another would
+    // double the work at every level.
+    let mut readings: Vec<Vec<Event>> = Vec::new();
+    for envs in ENV_READINGS {
+        let mut events = Vec::new();
+        collect_events(command, Reading { home, envs }, 0, &mut events);
+        let read_alike = !events.contains(&Event::EnvsDiffer);
+        if !readings.contains(&events) {
+            readings.push(events);
+        }
+        if read_alike {
+            break;
+        }
+    }
+    readings
+        .into_iter()
+        .find_map(|events| judge_events(events, surroundings, judge, judge_secret))
+}
+
+fn judge_events(
+    events: Vec<Event>,
+    surroundings: &Surroundings<'_>,
+    judge: Judge<'_>,
+    judge_secret: &dyn Fn(&str) -> Option<FileProtectionVerdict>,
+) -> Option<(String, FileProtectionVerdict)> {
     let mut names = surroundings.bases.clone();
     let mut trees = surroundings.tree_bases.clone();
     let mut before_sure: Option<Vec<PathBuf>> = None;
@@ -106,7 +138,7 @@ pub(crate) fn shell_write_verdict(
     let mut secret_dirs_read = 0;
     for event in events {
         match event {
-            Event::Unsafe => {}
+            Event::Unsafe | Event::EnvsDiffer => {}
             Event::Enter => scopes.push((names.clone(), trees.clone(), before_sure.clone())),
             Event::Leave => {
                 if let Some((n, t, b)) = scopes.pop() {
@@ -701,17 +733,17 @@ fn class_matches(class: &[u8], c: u8) -> Option<(bool, usize)> {
     None
 }
 
-fn collect_events(text: &str, home: Option<&str>, depth: u8, events: &mut Vec<Event>) {
+fn collect_events(text: &str, reading: Reading<'_>, depth: u8, events: &mut Vec<Event>) {
     if depth > MAX_DEPTH {
         return;
     }
     let prepared = crate::unwrap::prepare_for_splitting(text);
     let mut segment: Vec<Word> = Vec::new();
-    let mut lexed = lex(&prepared, home).into_iter().peekable();
+    let mut lexed = lex(&prepared, reading.home).into_iter().peekable();
     let mut after_or: Option<Option<usize>> = None;
     let nested = |inner: &str, events: &mut Vec<Event>| {
         events.push(Event::Enter);
-        collect_events(inner, home, depth + 1, events);
+        collect_events(inner, reading, depth + 1, events);
         events.push(Event::Leave);
     };
     while let Some(item) = lexed.next() {
@@ -722,7 +754,7 @@ fn collect_events(text: &str, home: Option<&str>, depth: u8, events: &mut Vec<Ev
                 if pipe {
                     events.push(Event::Unsafe);
                 }
-                flush(&segment, and, pipe, &mut after_or, home, depth, events);
+                flush(&segment, and, pipe, &mut after_or, reading, depth, events);
                 segment.clear();
                 if or {
                     let cd =
@@ -769,7 +801,15 @@ fn collect_events(text: &str, home: Option<&str>, depth: u8, events: &mut Vec<Ev
             }
         }
     }
-    flush(&segment, false, false, &mut after_or, home, depth, events);
+    flush(
+        &segment,
+        false,
+        false,
+        &mut after_or,
+        reading,
+        depth,
+        events,
+    );
 }
 
 // `cd x || exit` is as sure as `cd x &&`: what follows runs only in `x`.
@@ -778,7 +818,7 @@ fn flush(
     then_and: bool,
     then_pipe: bool,
     after_or: &mut Option<Option<usize>>,
-    home: Option<&str>,
+    reading: Reading<'_>,
     depth: u8,
     events: &mut Vec<Event>,
 ) {
@@ -795,7 +835,7 @@ fn flush(
             _ => events.push(Event::Or),
         }
     }
-    segment_events(segment, then_and, then_pipe, home, depth, events);
+    segment_events(segment, then_and, then_pipe, reading, depth, events);
 }
 
 fn redirect_writes_to(op: &str, target: &Word) -> bool {
@@ -810,30 +850,40 @@ fn segment_events(
     words: &[Word],
     then_and: bool,
     then_pipe: bool,
-    home: Option<&str>,
+    reading: Reading<'_>,
     depth: u8,
     events: &mut Vec<Event>,
 ) {
     let texts: Vec<String> = words.iter().map(|w| w.text.clone()).collect();
-    mention_events(words, then_pipe, depth, events);
-    let stripped = crate::unwrap::unwrap_transparent(&texts);
-    let offset = if texts.ends_with(&stripped) {
-        texts.len() - stripped.len()
-    } else {
-        0
-    };
-    let words = &words[offset..];
-    let Some(first) = words.first() else {
-        return;
-    };
-    if let Some(inner) = crate::unwrap::extract_shell_inner(&texts[offset..]) {
-        events.push(Event::Enter);
-        collect_events(&inner, home, depth + 1, events);
-        events.push(Event::Leave);
-        return;
+    let prefix = Prefix::read(&texts, reading.envs);
+    if prefix.depends_on_env() {
+        events.push(Event::EnvsDiffer);
     }
-    let program = first.text.rsplit('/').next().unwrap_or(&first.text);
-    program_events(program, &words[1..], then_and, home, depth, events);
+    let Some(first) = words.get(prefix.command) else {
+        return;
+    };
+    let command = &texts[prefix.command..];
+    let apart = prefix.runs_apart();
+    if apart {
+        events.push(Event::Enter);
+        events.extend(prefix.directories().map(|dir| Event::Cd {
+            target: word(dir, words.iter().any(|w| w.glob && w.text == dir)),
+            sure: true,
+        }));
+    }
+    mention_events(words, command, then_pipe, depth, events);
+    if let Some(inner) = crate::unwrap::extract_shell_inner(command) {
+        events.push(Event::Enter);
+        collect_events(&inner, reading, depth + 1, events);
+        events.push(Event::Leave);
+    } else {
+        let program = crate::unwrap::basename(&first.text);
+        let args = &words[prefix.command + 1..];
+        program_events(program, args, then_and, reading, depth, events);
+    }
+    if apart {
+        events.push(Event::Leave);
+    }
 }
 
 const NAME_READERS: &[&str] = &[
@@ -843,14 +893,18 @@ const NAME_READERS: &[&str] = &[
 
 // Not exempt when its output goes on through a pipe (`ls -d <key> | xargs
 // cat`), nor `find` or `fd` when they run or write something.
-fn mention_events(words: &[Word], then_pipe: bool, depth: u8, events: &mut Vec<Event>) {
-    let texts: Vec<String> = words.iter().map(|w| w.text.clone()).collect();
-    let stripped = crate::unwrap::unwrap_transparent(&texts);
-    let Some(program) = stripped.first() else {
+fn mention_events(
+    words: &[Word],
+    command: &[String],
+    then_pipe: bool,
+    depth: u8,
+    events: &mut Vec<Event>,
+) {
+    let Some(program) = command.first() else {
         return;
     };
     let acts = match program.as_str() {
-        "find" => stripped.iter().any(|t| {
+        "find" => command.iter().any(|t| {
             matches!(
                 t.as_str(),
                 "-exec"
@@ -864,12 +918,12 @@ fn mention_events(words: &[Word], then_pipe: bool, depth: u8, events: &mut Vec<E
                     | "-fprintf"
             )
         }),
-        "fd" => stripped.iter().any(|t| {
+        "fd" => command.iter().any(|t| {
             t.starts_with("--exec")
                 || (t.starts_with('-') && !t.starts_with("--") && t.contains(['x', 'X']))
         }),
         _ => false,
-    } || stripped
+    } || command
         .iter()
         .any(|t| t.contains("fromfile") || t.contains("files0-from"));
     if words.iter().any(|w| {
@@ -962,7 +1016,7 @@ fn program_events(
     program: &str,
     args: &[Word],
     then_and: bool,
-    home: Option<&str>,
+    reading: Reading<'_>,
     depth: u8,
     events: &mut Vec<Event>,
 ) {
@@ -971,7 +1025,7 @@ fn program_events(
             let target = operands(args)
                 .into_iter()
                 .next()
-                .unwrap_or_else(|| word(home.unwrap_or("~"), false));
+                .unwrap_or_else(|| word(reading.home.unwrap_or("~"), false));
             if target.text != "-" {
                 events.push(Event::Cd {
                     target,
@@ -1065,8 +1119,8 @@ fn program_events(
             &["output-document", "output-file", "append-output"],
             events,
         ),
-        "find" => find_events(args, home, depth, events),
-        "xargs" => xargs_events(args, home, depth, events),
+        "find" => find_events(args, reading, depth, events),
+        "xargs" => xargs_events(args, reading, depth, events),
         _ => {}
     }
 }
@@ -1265,7 +1319,7 @@ const FIND_WRITERS: &[&str] = &[
     "mv", "ln", "cp", "install", "rsync", "ditto", "touch", "tee", "sed", "gsed", "perl", "dd",
 ];
 
-fn find_events(args: &[Word], home: Option<&str>, depth: u8, events: &mut Vec<Event>) {
+fn find_events(args: &[Word], reading: Reading<'_>, depth: u8, events: &mut Vec<Event>) {
     let mut i = 0;
     let mut starts: Vec<&Word> = Vec::new();
     while i < args.len() {
@@ -1303,11 +1357,10 @@ fn find_events(args: &[Word], home: Option<&str>, depth: u8, events: &mut Vec<Ev
                     .cloned()
                     .collect();
                 if let Some(p) = inner.first() {
-                    let base = p.text.rsplit('/').next().unwrap_or(&p.text);
-                    deletes |= FIND_WRITERS.contains(&base);
+                    deletes |= FIND_WRITERS.contains(&crate::unwrap::basename(&p.text));
                 }
                 let literal: Vec<Word> = inner.into_iter().filter(|w| w.text != "{}").collect();
-                segment_events(&literal, false, false, home, depth + 1, events);
+                segment_events(&literal, false, false, reading, depth + 1, events);
             }
             _ => {}
         }
@@ -1317,7 +1370,7 @@ fn find_events(args: &[Word], home: Option<&str>, depth: u8, events: &mut Vec<Ev
     }
 }
 
-fn xargs_events(args: &[Word], home: Option<&str>, depth: u8, events: &mut Vec<Event>) {
+fn xargs_events(args: &[Word], reading: Reading<'_>, depth: u8, events: &mut Vec<Event>) {
     let mut i = 0;
     while i < args.len() {
         let t = args[i].text.as_str();
@@ -1335,7 +1388,7 @@ fn xargs_events(args: &[Word], home: Option<&str>, depth: u8, events: &mut Vec<E
         i += if takes_value { 2 } else { 1 };
     }
     if i < args.len() {
-        segment_events(&args[i..], false, false, home, depth + 1, events);
+        segment_events(&args[i..], false, false, reading, depth + 1, events);
     }
 }
 
@@ -2085,7 +2138,11 @@ mod tests {
 
     fn targets(command: &str) -> Vec<String> {
         let mut events = Vec::new();
-        collect_events(command, Some("/h"), 0, &mut events);
+        let reading = Reading {
+            home: Some("/h"),
+            envs: ENV_READINGS[0],
+        };
+        collect_events(command, reading, 0, &mut events);
         let mut out: Vec<String> = Vec::new();
         for e in events {
             if let Event::Write { target, .. } = e

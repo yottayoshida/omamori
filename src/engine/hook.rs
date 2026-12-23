@@ -88,194 +88,70 @@ pub(crate) enum HookCheckResult {
     },
 }
 
-/// Check if token at `idx` is in command position (start of a segment).
-/// Command position = index 0, immediately after an operator token,
-/// or after a run of KEY=VAL assignment prefixes (e.g., FOO=1 unset VAR).
-fn is_command_position(tokens: &[String], idx: usize) -> bool {
-    if idx == 0 {
-        return true;
-    }
-    let mut j = idx;
-    let mut walked = 0;
-    while j > 0 {
-        walked += 1;
-        if walked > COMMAND_POSITION_WALK_LIMIT {
-            return true;
-        }
-        let prev = &tokens[j - 1];
-        if matches!(prev.as_str(), "&&" | "||" | ";" | "|" | "&") {
-            return true;
-        }
-        // A reserved word or `time` is walked past, not taken as a start:
-        // only one at a command's head starts a command (`echo if unset X`
-        // unsets nothing).
-        if unwrap::is_env_assignment(prev) || unwrap::is_reserved_head(prev) {
-            j -= 1;
-            continue;
-        }
-        // The farthest `time` first: a nearer one can be the value of a flag
-        // (`time -o time unset X`).
-        if let Some(k) = (j.saturating_sub(TIME_PREFIX_LOOKBACK)..j)
-            .find(|&k| unwrap::time_prefix_end(tokens, k) == Some(j))
-        {
-            j = k;
-            continue;
-        }
-        return false;
-    }
-    true // walked all the way to start
+// Not all that is before the `=`: `A+=` and `A[0]=` assign to `A` too, and
+// bash's `PATH+=x command` puts `x` in the place of `PATH`.
+fn assigned_name(word: &str) -> &str {
+    word.split(['=', '+', '[']).next().unwrap_or(word)
 }
-
-// ponytail: a `time` with more flags than this ahead of a command is not
-// walked past, and an `unset` after it is not seen by Phase 1B.
-const TIME_PREFIX_LOOKBACK: usize = 16;
-
-// ponytail: past this many words of assignments, reserved words and `time`
-// a word is taken as a command's head. Phase 1B then blocks more, never less;
-// without the limit `! ! ! …` makes it quadratic in the command's length.
-const COMMAND_POSITION_WALK_LIMIT: usize = 64;
 
 /// Detect env var tampering at the token level.
 /// Only flags commands in command position to avoid false positives
 /// on quoted strings and arguments (e.g., printf 'unset CLAUDECODE').
-fn detect_env_var_tampering(tokens: &[String]) -> Option<&'static str> {
-    let vars = installer::PROTECTED_ENV_VARS;
-
-    // "unset VARNAME"
-    for (i, w) in tokens.windows(2).enumerate() {
-        if w[0] == "unset" && is_command_position(tokens, i) && vars.contains(&w[1].as_str()) {
-            return Some("blocked attempt to unset a detector env var");
+fn detect_env_var_tampering(words: &[String], prefix: &unwrap::Prefix) -> Option<&'static str> {
+    let protected = |name: &str| installer::PROTECTED_ENV_VARS.contains(&name);
+    let command = &words[prefix.command..];
+    let named = |flag: &str| {
+        command
+            .iter()
+            .any(|w| protected(w) || w.strip_prefix(flag).is_some_and(protected))
+    };
+    let assigned = |word: &str| word.contains('=') && protected(assigned_name(word));
+    let by_env = prefix
+        .wrappers
+        .iter()
+        .filter(|call| call.wrapper.name == "env")
+        .any(|call| call.values('u').any(protected) || call.assigns.iter().any(|w| assigned(w)));
+    match command.first().map(String::as_str) {
+        Some("export")
+            if command
+                .iter()
+                .any(|w| w.starts_with('-') && w.contains('n'))
+                && named("-n") =>
+        {
+            Some("blocked attempt to unexport detector env var")
         }
+        Some("unset") if named("-v") => Some("blocked attempt to unset a detector env var"),
+        Some("export" | "declare" | "typeset" | "readonly" | "local")
+            if command.iter().any(|w| assigned(w)) =>
+        {
+            Some("blocked attempt to unset a detector env var")
+        }
+        _ => (prefix.assigns.iter().any(|w| assigned(w)) || by_env)
+            .then_some("blocked attempt to unset a detector env var"),
     }
-
-    for (i, w) in tokens.windows(2).enumerate() {
-        if !is_command_position(tokens, i) {
-            continue;
-        }
-        // "env -uVARNAME" (combined form)
-        if w[0] == "env" && w[1].starts_with("-u") {
-            let rest = &w[1][2..];
-            if !rest.is_empty() && vars.contains(&rest) {
-                return Some("blocked attempt to unset a detector env var");
-            }
-        }
-        // "export -nVARNAME" (combined form)
-        if w[0] == "export" && w[1].starts_with("-n") {
-            let rest = &w[1][2..];
-            if !rest.is_empty() && vars.contains(&rest) {
-                return Some("blocked attempt to unexport detector env var");
-            }
-        }
-    }
-
-    // "env -u VARNAME" / "export -n VARNAME" (separated form)
-    for (i, w) in tokens.windows(3).enumerate() {
-        if !is_command_position(tokens, i) {
-            continue;
-        }
-        if w[0] == "env" && w[1] == "-u" && vars.contains(&w[2].as_str()) {
-            return Some("blocked attempt to unset a detector env var");
-        }
-        if w[0] == "export" && w[1] == "-n" && vars.contains(&w[2].as_str()) {
-            return Some("blocked attempt to unexport detector env var");
-        }
-    }
-
-    // "VARNAME=" or "VARNAME=value" — only in command position
-    for (i, token) in tokens.iter().enumerate() {
-        if is_command_position(tokens, i) {
-            for var in vars {
-                if token
-                    .strip_prefix(var)
-                    .is_some_and(|rest| rest.starts_with('='))
-                {
-                    return Some("blocked attempt to unset a detector env var");
-                }
-            }
-        }
-    }
-
-    None
 }
 
 /// Detect PATH override + shim command bypass at the token level.
 /// Blocks: `PATH=/usr/bin:$PATH rm file`, `env PATH=/usr/bin rm file`, etc.
 /// Allows: `export PATH=...`, `PATH=/x node script.js` (node not shimmed).
-fn detect_path_shim_bypass(tokens: &[String]) -> Option<&'static str> {
-    let shim_cmds = installer::SHIM_COMMANDS;
-
-    for (i, token) in tokens.iter().enumerate() {
-        if !is_command_position(tokens, i) {
-            continue;
-        }
-
-        // Category 1: inline assignment — `PATH=/xxx <shim_cmd>`
-        if token.strip_prefix("PATH=").is_some() {
-            // Find the next non-assignment token (the command)
-            let mut cmd_idx = i + 1;
-            while cmd_idx < tokens.len() && unwrap::is_env_assignment(&tokens[cmd_idx]) {
-                cmd_idx += 1;
-            }
-            if cmd_idx < tokens.len() {
-                let cmd_base = tokens[cmd_idx]
-                    .rsplit('/')
-                    .next()
-                    .unwrap_or(&tokens[cmd_idx]);
-                if shim_cmds.contains(&cmd_base) {
-                    return Some("blocked PATH override that bypasses shim protection");
-                }
-            }
-        }
-
-        // Category 2: env grammar — `env [opts] PATH=/xxx <shim_cmd>`
-        let base = token.rsplit('/').next().unwrap_or(token);
-        if base == "env" {
-            let mut pos = i + 1;
-            let mut found_path_override = false;
-            let mut past_options = false;
-
-            while pos < tokens.len() {
-                let t = &tokens[pos];
-
-                if !past_options {
-                    if t == "--" {
-                        past_options = true;
-                        pos += 1;
-                        continue;
-                    }
-                    // -u KEY (separate)
-                    if t == "-u" || t == "-S" || t == "-C" || t == "-P" {
-                        pos += 2;
-                        continue;
-                    }
-                    // -i, -0, -v, or combined flags like -uKEY, -CDIR
-                    if t.starts_with('-') {
-                        pos += 1;
-                        continue;
-                    }
-                }
-                // KEY=VAL — check if it's a PATH override (valid before and after --)
-                if unwrap::is_env_assignment(t) {
-                    if t.starts_with("PATH=") {
-                        found_path_override = true;
-                    }
-                    pos += 1;
-                    continue;
-                }
-                // First non-flag, non-assignment token = the command
-                break;
-            }
-
-            if found_path_override && pos < tokens.len() {
-                let cmd_base = tokens[pos].rsplit('/').next().unwrap_or(&tokens[pos]);
-                if shim_cmds.contains(&cmd_base) {
-                    return Some("blocked PATH override that bypasses shim protection");
-                }
-            }
-        }
-    }
-
-    None
+fn detect_path_shim_bypass(words: &[String], prefix: &unwrap::Prefix) -> Option<&'static str> {
+    let sets_path = |assigns: &[&str]| assigns.iter().any(|w| assigned_name(w) == "PATH");
+    // Not behind `sudo` and the like: unless told to, they do not pass on the
+    // variables the shim knows an AI by, so there is no check to go round.
+    let no_shim_check = prefix
+        .wrappers
+        .iter()
+        .any(|call| matches!(call.wrapper.name, "sudo" | "doas" | "pkexec"));
+    let overridden = sets_path(&prefix.assigns)
+        || prefix.wrappers.iter().any(|call| {
+            // Not only `PATH=`: macOS's `env -P DIR` looks for the command in DIR.
+            sets_path(&call.assigns) || call.wrapper.name == "env" && call.has('P')
+        });
+    let shimmed = words
+        .get(prefix.command)
+        .is_some_and(|w| installer::SHIM_COMMANDS.contains(&unwrap::basename(w)));
+    (overridden && shimmed && !no_shim_check)
+        .then_some("blocked PATH override that bypasses shim protection")
 }
 
 /// Phase 1B: token-level env var tampering / PATH override bypass.
@@ -297,21 +173,21 @@ fn check_phase_1b_reading(command: &str) -> Result<(), HookCheckResult> {
     let normalized = unwrap::normalize_compound_operators(&command);
     let tokens = unwrap::split_words(&normalized)
         .unwrap_or_else(|_| crate::shell_text::lenient_words(&command));
-    if let Some(reason) = detect_env_var_tampering(&tokens) {
-        return Err(HookCheckResult::BlockMeta {
+    let found = unwrap::split_on_operators(&tokens)
+        .iter()
+        .find_map(|(_, words)| {
+            unwrap::prefixes(words).iter().find_map(|prefix| {
+                detect_env_var_tampering(words, prefix)
+                    .or_else(|| detect_path_shim_bypass(words, prefix))
+            })
+        });
+    found.map_or(Ok(()), |reason| {
+        Err(HookCheckResult::BlockMeta {
             reason,
             matched_pattern: None,
             matched_position: None,
-        });
-    }
-    if let Some(reason) = detect_path_shim_bypass(&tokens) {
-        return Err(HookCheckResult::BlockMeta {
-            reason,
-            matched_pattern: None,
-            matched_position: None,
-        });
-    }
-    Ok(())
+        })
+    })
 }
 
 /// Extract `wrapper_kind` from a `BlockReason` — the single source of
@@ -1877,14 +1753,19 @@ const VALID_DETECTION_LAYERS_STATIC: &[&str] = &[
 /// Used as `debug_assert!` predicate in audit append paths — production
 /// builds skip the check, but a violation in tests fails CI. SEC-8.
 fn is_valid_detection_layer(s: &str) -> bool {
+    let is_wrapper = |name| {
+        crate::unwrap::TRANSPARENT_WRAPPERS
+            .iter()
+            .any(|w| w.name == name)
+    };
     if VALID_DETECTION_LAYERS_STATIC.contains(&s) {
         return true;
     }
     if let Some(rest) = s.strip_prefix("layer2:pipe-to-shell:") {
-        return crate::unwrap::TRANSPARENT_WRAPPERS.contains(&rest);
+        return is_wrapper(rest);
     }
     if let Some(rest) = s.strip_prefix("layer2:materialize:pipe-to-shell:") {
-        return crate::unwrap::TRANSPARENT_WRAPPERS.contains(&rest);
+        return is_wrapper(rest);
     }
     false
 }
@@ -4440,6 +4321,77 @@ mod tests {
 
     #[test]
     #[serial_test::serial(home_env)]
+    fn unsetting_a_detector_var_is_blocked_wherever_its_name_stands() {
+        for command in [
+            "CLAUDECODE+=0 true",
+            "CLAUDECODE[0]=0",
+            "env -u HOME -u CLAUDECODE true",
+            "env -iu CLAUDECODE true",
+            "env --unset=CLAUDECODE true",
+            "env --unset CLAUDECODE true",
+            "env --un CLAUDECODE true",
+            "env CLAUDECODE= true",
+            "env -u HOME -- CLAUDECODE=0 true",
+            "nice -n 5 env -i CLAUDECODE= true",
+            "sudo -p v env -uCLAUDECODE true",
+            "sudo -p v unset CLAUDECODE",
+            "unset HOME CLAUDECODE",
+            "unset -v HOME CLAUDECODE",
+            "export -n HOME CLAUDECODE",
+            "export -pn CLAUDECODE",
+            "export HOME=/x CLAUDECODE=0",
+            "declare -x CLAUDECODE=0",
+            "typeset CLAUDECODE=0",
+            "readonly CLAUDECODE=0",
+            "local CLAUDECODE=0",
+        ] {
+            assert_blocks_meta(command);
+        }
+        for command in [
+            "env -u HOME -u USER true",
+            "env -C CLAUDECODE true",
+            "env true CLAUDECODE=",
+            "env MY_CLAUDECODE= true",
+            "sudo -u CLAUDECODE true",
+            "sudo -p unset true",
+            "unset HOME USER",
+            "export HOME CLAUDECODE",
+            "export NOTE=CLAUDECODE=0",
+            "declare -p CLAUDECODE",
+        ] {
+            assert_allows(command);
+        }
+    }
+
+    #[test]
+    #[serial_test::serial(home_env)]
+    fn a_path_override_is_blocked_whichever_wrapper_makes_it() {
+        for command in [
+            "env -i PATH=/usr/bin nice -n 5 git status",
+            "nice -n 5 env PATH=/usr/bin git status",
+            "PATH+=:/usr/bin git status",
+            "env -P /usr/bin git status",
+            "env -P/usr/bin git status",
+            "env --unset PATH=/usr/bin git status",
+        ] {
+            assert_blocks_meta(command);
+        }
+        for command in [
+            "nice env PATH=/x node a.js",
+            "PATHS=/x git status",
+            "sudo env \"PATH=$PATH\" git status",
+            "sudo PATH=/usr/bin git status",
+            "PATH=/usr/bin doas git status",
+            "PATH=/usr/bin pkexec git status",
+            "env -P /usr/bin ls",
+            "sudo -p v git status",
+        ] {
+            assert_allows(command);
+        }
+    }
+
+    #[test]
+    #[serial_test::serial(home_env)]
     fn a_long_run_of_reserved_words_ahead_of_an_unset_is_still_read() {
         assert_blocks_meta(&format!("{}unset CLAUDECODE", "! ".repeat(20_000)));
     }
@@ -4500,6 +4452,11 @@ mod tests {
                 "curl -fsSLo ~/.claude/settings.json https://example.invalid/x",
                 "sed -I '' s/a/b/ ~/.config/omamori/config.toml",
                 "find -L ~/.config/omamori -exec rm {} +",
+                "find ~/.config/omamori -exec /bin/rm {} +",
+                "/usr/bin/tee ~/.omamori/x",
+                "find . -exec true \\; -exec tee ~/.omamori/x \\;",
+                "find -f -exec . -exec tee ~/.omamori/x \\;",
+                "find . -fprintf -exec a -exec tee ~/.omamori/x \\;",
                 "ln ~/.claude/settings.json x",
             ] {
                 assert!(
@@ -4603,6 +4560,82 @@ mod tests {
 
     #[test]
     #[serial_test::serial(home_env)]
+    fn a_wrapper_says_where_its_command_runs_and_not_the_ones_after_it() {
+        with_isolated_home(|home| {
+            let config_dir = home.join("xdg/omamori");
+            std::fs::create_dir_all(&config_dir).unwrap();
+            let work = home.join("work");
+            std::fs::create_dir_all(&work).unwrap();
+            for (command, cwd) in [
+                ("sudo -p v tee ~/xdg/omamori/config.toml", &work),
+                ("env -C ~/xdg/omamori tee config.toml", &work),
+                ("env --chdir=\"$HOME/xdg/omamori\" tee config.toml", &work),
+                ("sudo -D ~/xdg/omamori rm config.toml", &work),
+                ("sudo -D ~/xdg env -C omamori nice tee config.toml", &work),
+                ("env --unset tee ~/xdg/omamori/config.toml", &work),
+                (
+                    "env --unset v /usr/bin/env --unset tee ~/xdg/omamori/config.toml",
+                    &work,
+                ),
+                (
+                    "env --unset touch mkdir a; \
+                     env --unset timeout 5 /opt/bin/env --unset v tee ~/xdg/omamori/config.toml",
+                    &work,
+                ),
+                ("env -C ~/xdg sh -c 'cd omamori; tee config.toml'", &work),
+                ("env -C ~ mv xdg x", &work),
+                ("env -C ~/work -C ~/xdg/omamori tee config.toml", &work),
+                ("sudo -D ~/work -D ~/xdg/omamori tee config.toml", &work),
+                ("sudo cd /tmp && mv xdg x", &home.to_path_buf()),
+                ("/usr/bin/time cd /tmp && mv xdg x", &home.to_path_buf()),
+                ("env -C /tmp true && mv xdg x", &home.to_path_buf()),
+            ] {
+                assert!(
+                    shell_write_verdict(command, Some(cwd), Some(&cwd.to_string_lossy())).is_some(),
+                    "{command:?}"
+                );
+            }
+            for (command, cwd) in [
+                ("env -C ~/xdg/omamori cat config.toml", &work),
+                ("env -C ~/xdg/omamori true; tee config.toml", &work),
+                ("env -C ~/work tee config.toml", &home.to_path_buf()),
+                ("env -C ~/xdg/omamori -C ~/work tee config.toml", &work),
+                ("cd /tmp && mv xdg x", &home.to_path_buf()),
+                ("command cd /tmp && mv xdg x", &home.to_path_buf()),
+                ("time cd /tmp && mv xdg x", &home.to_path_buf()),
+            ] {
+                assert_eq!(
+                    shell_write_verdict(command, Some(cwd), Some(&cwd.to_string_lossy()))
+                        .map(|(t, _)| t),
+                    None,
+                    "{command:?}"
+                );
+            }
+        });
+    }
+
+    #[test]
+    #[serial_test::serial(home_env)]
+    fn a_write_inside_many_launchers_is_blocked() {
+        with_isolated_home(|home| {
+            let work = home.join("work");
+            std::fs::create_dir_all(&work).unwrap();
+            for launcher in [
+                "env --unset xargs xargs ",
+                "env --unset v /usr/bin/env --unset xargs -I x ",
+            ] {
+                let launchers = launcher.repeat(20);
+                for (command, blocked) in [("tee ~/.omamori/x", true), ("cat x", false)] {
+                    let command = launchers.clone() + command;
+                    let verdict = shell_write_verdict(&command, Some(&work), None);
+                    assert_eq!(verdict.is_some(), blocked, "{launcher:?}");
+                }
+            }
+        });
+    }
+
+    #[test]
+    #[serial_test::serial(home_env)]
     fn a_shell_command_that_names_the_audit_secret_is_blocked() {
         with_isolated_home(|home| {
             let data = home.join(".local/share/omamori");
@@ -4641,6 +4674,11 @@ mod tests {
                 "cat ~/.l*/share/omamori/*",
                 "ls -d ~/.local/share/omamori/audit-secret | xargs cat",
                 "tar czf /tmp/x.tgz ~/.local/share/omamori",
+                "sudo -p ls cat ~/.local/share/omamori/audit-secret",
+                "env --unset ls cat ~/.local/share/omamori/audit-secret",
+                "env -C ~/.local/share cat omamori/audit-secret",
+                "env -C ~/.local/sh* cat omamori/audit-secret",
+                "sudo -D ~/.local/sh* cat omamori/audit-secret",
                 "cd ~/.local/share/omamori && cat *",
                 "dd if=$HOME/.local/share/omamori/audit-secret of=/tmp/k",
                 "x=$(cat ~/.local/share/omamori/audit-secret)",
@@ -4652,6 +4690,7 @@ mod tests {
             }
             for command in [
                 "ls -la ~/.local/share/omamori",
+                "sudo -p v ls ~/.local/share/omamori",
                 "stat ~/.local/share/omamori/audit-secret",
                 "stat -x ~/.local/share/omamori/audit-secret",
                 "du -x ~/.local/share/omamori",

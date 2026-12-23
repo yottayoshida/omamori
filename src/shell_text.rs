@@ -499,12 +499,13 @@ pub(crate) fn lenient_words(text: &str) -> Vec<String> {
     let mut nested: Vec<Pending> = Vec::new();
     let mut bodies: Vec<Pending> = Vec::new();
     let mut words: Vec<String> = Vec::new();
-    let mut word: Vec<u8> = Vec::new();
-    let finish = |word: &mut Vec<u8>, words: &mut Vec<String>| {
-        if !word.is_empty() {
-            words.push(String::from_utf8_lossy(word).into_owned());
-            word.clear();
-        }
+    // Not an empty one for none: `''` is a word, and an option's value.
+    let mut word: Option<Vec<u8>> = None;
+    let finish = |word: &mut Option<Vec<u8>>, words: &mut Vec<String>| {
+        words.extend(
+            word.take()
+                .map(|word| String::from_utf8_lossy(&word).into_owned()),
+        );
     };
     let mut i = 0;
     while i < bytes.len() {
@@ -517,6 +518,7 @@ pub(crate) fn lenient_words(text: &str) -> Vec<String> {
             && !nested.is_empty()
         {
             tracker.step(bytes, i);
+            let word = word.get_or_insert_default();
             word.push(b);
             i += 1;
             // Not to the end of the text when a body is not closed: that would
@@ -578,8 +580,10 @@ pub(crate) fn lenient_words(text: &str) -> Vec<String> {
             let escape_mark = level && k == 0 && c == b'\\';
             let ansi_mark = level && k == 0 && c == b'$' && bytes.get(i + 1) == Some(&b'\'');
             let continuation = level && c == b'\n';
-            if !(quote_mark || escape_mark || ansi_mark || continuation) {
-                word.push(c);
+            if quote_mark {
+                word.get_or_insert_default();
+            } else if !(escape_mark || ansi_mark || continuation) {
+                word.get_or_insert_default().push(c);
             }
         }
         i = next;
@@ -1511,6 +1515,14 @@ mod tests {
         assert_eq!(
             lenient_words("# don't\ngit push --force\necho 'x"),
             vec![";", "git", "push", "--force", ";", "echo", "x"]
+        );
+    }
+
+    #[test]
+    fn lenient_words_keep_an_empty_word() {
+        assert_eq!(
+            lenient_words("sudo -p '' ls \"\"  a''b; echo 'x"),
+            vec!["sudo", "-p", "", "ls", "", "ab", ";", "echo", "x"]
         );
     }
 
