@@ -12,6 +12,8 @@ omamori can adjust actions based on what the command targets:
 | `rm -rf "$(mktemp -d)"` | trash | **log-only** (inside the user's temporary directory; macOS) |
 | `rm -rf src/` | trash | **block** (protected) |
 | `git reset --hard` (no changes) | stash-then-exec | **log-only** (git-aware; not applied when the command picks its repository with a global option or a `GIT_*` variable) |
+| `git clean -fd target/` | block | **log-only** (regenerable; every path given to it has to be) |
+| `git clean -f` (nothing untracked) | block | **log-only** (git-aware; not with `-x`, `-X` or a pattern with a `!`, which also remove ignored files) |
 
 A recursive `rm` that a trash rule catches runs as log-only only when every path rm would remove is a regenerable path or lies inside the user's temporary directory; otherwise it goes to Trash. "Every path rm would remove" is every operand `rm` itself reads — including one before a `--` or one starting with `-` after the first — at the place it resolves to after following links. One operand outside is enough to send the whole command to Trash.
 
@@ -101,5 +103,7 @@ action = "block"     # default: "materialize". Set to "block" to hard-block all 
 retention_days = 7   # auto-prune staging files older than N days. 0 = disabled.
 max_files = 500      # cap on staging file count; oldest deleted first. 0 = disabled.
 ```
+
+**Words in a rule of your own** match as you write them, and a single letter also inside a bundle of letters (`-f` in `-rf`). Unlike a built-in rule, yours does not catch a long option cut short or another name for it: list each spelling you mean. A rule of yours does not weaken a built-in one that catches the same command.
 
 **Notes**: config requires `chmod 600`. Destinations must be absolute paths on the same volume. System directories and symlinks are rejected.

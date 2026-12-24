@@ -66,11 +66,11 @@ A public pull request that adds a Defense Boundary Matrix row or a `tests/hook_i
 
 - recursive `rm` variants matched by the default rules
 - `git reset --hard`
-- force pushes
-- destructive `git clean`
-- `chmod 777`
+- force pushes (`--force`, `-f`, `--mirror`, a refspec that starts with `+`)
+- `git clean`, except a dry run; one with a force option can still be blocked
+- `chmod 777`, however it is written
 - `find -delete` / `find --delete`
-- `rsync --delete` and 7 variants (`--del`, `--delete-before`, `--delete-during`, `--delete-after`, `--delete-excluded`, `--delete-delay`, `--remove-source-files`)
+- `rsync --delete` and its variants (`--del`, every option that starts with `--delete-`, `--remove-source-files`, `--remove-sent-files`)
 - Custom rules defined via `config.toml`
 
 ### Defense Boundary Matrix (v0.10.1+)
@@ -90,6 +90,7 @@ A machine-readable projection of this matrix (surface list + per-layer status, o
 | `git push --force` / `git clean -f` | supported | supported | `omamori test`, CI, hook integration |
 | `chmod 777` | supported | supported | `omamori test`, CI, hook integration |
 | `find -delete` / `rsync --delete` variants | supported | supported | `omamori test`, CI, hook integration |
+| The commands above in another spelling: an option cut short or bundled, `rm -R`, a `+` refspec, `chmod a+rwx` | supported | supported | Hook integration, `built_in_rules_stop_what_they_name_however_the_program_lets_it_be_written` |
 | Full-path execution (`/bin/rm -rf`) | not covered | supported | Hook integration Phase 2 rule tests |
 | Shell wrapper evasion (`sudo env bash -c "rm -rf"`, wrapper options and their values included) | not covered | supported | Hook integration unwrap tests |
 | Pipe-to-shell (`curl URL \| bash` and wrapper variants) | not covered | supported | Hook integration pipe-to-shell corpus |
@@ -111,6 +112,8 @@ A machine-readable projection of this matrix (surface list + per-layer status, o
 |---------|--------|-----------|
 | Interpreter commands (`python -c "shutil.rmtree(...)"`) | Zero real-world incidents in target tools; protocol-level enforcement (MCP) is the right layer | [#74](https://github.com/yottayoshida/omamori/issues/74) |
 | Commands outside the curated rule set | omamori guards a narrow set of known destructive patterns, not arbitrary commands | [Security Model](#security-model) |
+| `git push --force-with-lease` | The remote refuses it when the branch has moved since the last fetch | [How omamori works](docs/how-it-works.md#what-it-blocks) |
+| A force push that `git` takes from an alias or from its configuration, `-c` included, or that plumbing makes (`git send-pack`) | The configuration also comes from files and variables that are not on the command line; a rule reads the options and refspecs of `git push` | [How omamori works](docs/how-it-works.md#what-it-blocks) |
 | AI overwrites/destroys user source files via native Write/Edit tools | Command-guard scope: omamori's hook sees every Claude Code tool call but judges an editor-tool write only against omamori's own files; a write to anything else is left to the agent's own permission flow | Git hygiene (`git diff` before commit), AI tool file sandbox |
 
 #### Not caught — structural limit
@@ -854,7 +857,7 @@ Context-aware evaluation introduces dynamic action adjustment based on target pa
 
 | Threat | DREAD | Mitigation |
 |--------|-------|------------|
-| **T2: Symlink downgrade** | 9.0 | A downgrade of `rm` is decided on where `rm` acts: for every operand, both the entry itself (`realpath` of its parent joined with its name) and what it resolves to must qualify. Any resolution failure → no downgrade (fail-close). Other rules (`git clean`, `chmod`, `rsync`, `find`) still downgrade on one regenerable target whose `canonicalize()` succeeds — they do not yet get this treatment ([#617](https://github.com/yottayoshida/omamori/issues/617)) |
+| **T2: Symlink downgrade** | 9.0 | A downgrade of `rm` is decided on where `rm` acts: for every operand, both the entry itself (`realpath` of its parent joined with its name) and what it resolves to must qualify. Any resolution failure → no downgrade (fail-close). Other rules (`chmod`, `rsync`, `find`) still downgrade on one regenerable target whose `canonicalize()` succeeds, and `git clean` when every path given to it is regenerable and one of them does — they do not yet get this treatment ([#617](https://github.com/yottayoshida/omamori/issues/617)) |
 | **T1: Path traversal** | 8.0 | `protected_paths` matching uses lexical normalization (`.`, `..`, `//`, trailing `/`) — it can only escalate. A downgrade of `rm` does **not**: `..` is resolved by `realpath` after following links, as the kernel does, and `~` is a literal name, as it is to `rm`. Folding `..` first, or expanding `~` from `HOME`, names a path other than the one `rm` removes |
 | **T11: Operand mismatch** | 8.0 | An `rm` is downgraded only on the operands its own `getopt` sees: options stop at the first non-option argument, a lone `-`, or a consumed `--`, and every argument after that is an operand. Up to 1.5.0, reading only what follows a `--`, or skipping later arguments that start with `-`, let paths outside a regenerable one through |
 | **T10: TOCTOU** | 7.8 | Accepted residual risk. evaluate→execute window minimized. Cannot be eliminated in userspace. The user's temporary directory is a place another of the user's processes can rearrange between the check and `rm`, the same as any directory the user owns |
@@ -900,7 +903,7 @@ When context evaluation overrides a rule's action, the user-facing message is no
 | `trash` crate symlink behavior | Upstream dependency; monitor CHANGELOG |
 | Unicode normalization differences | macOS HFS+/APFS normalizes to NFD; practical impact is limited |
 | AI continuous path generation attempts | No rate limiting; mitigated by hooks |
-| Git-aware disabled by default | Opt-in design; documented trade-off |
+| Git-aware evaluation trusts `git status` | A `git reset --hard` or `git clean -f` with nothing to lose is not blocked; only the shim asks, the hook stops it either way |
 
 ## Safe Defaults
 

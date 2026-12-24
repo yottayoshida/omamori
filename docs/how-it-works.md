@@ -6,17 +6,17 @@ What it blocks, which tools it covers, how the layers fit together, and what it 
 
 | Command | Pattern | Action |
 |---------|---------|--------|
-| `rm` | `-r`, `-rf`, `-fr`, `--recursive` | **trash** — move to macOS Trash; **log-only** when everything removed is a regenerable path or below the user's temporary directory ([Configuration](configuration.md#context-aware-actions)) |
+| `rm` | `-r`, `-R`, `-rf`, `-fr`, `--recursive` | **trash** — move to macOS Trash; **log-only** when everything removed is a regenerable path or below the user's temporary directory ([Configuration](configuration.md#context-aware-actions)) |
 | `git` | `reset --hard` | **stash-then-exec** — `git stash` first, in the repository the reset acts on (`-C`, `--git-dir`, `--work-tree`, `GIT_DIR` included); **block** if another global option such as `-c` could move it |
-| `git` | `push --force`, `push -f` | **block** |
-| `git` | `clean -f`, `clean --force` | **block** |
-| `chmod` | `777` | **block** |
+| `git` | `push --force`, `push -f`, `push --mirror`, a refspec that starts with `+` | **block** |
+| `git` | `clean`, except a dry run (`-n`, `-nd`); one that also has `-f` can still be blocked | **block**; **log-only** where [Configuration](configuration.md#context-aware-actions) says so |
+| `chmod` | `777`, however it is written (`0777`, `a+rwx`), also with a set-id bit (`2777`); not with the sticky bit (`1777`) | **block** |
 | `find` | `-delete`, `--delete` | **block** |
-| `rsync` | `--delete` + 7 variants | **block** |
+| `rsync` | `--delete`, `--del`, every option that starts with `--delete-`, `--remove-source-files`, `--remove-sent-files` | **block** |
 
-**rsync blocked variants:**
+A built-in rule also catches these commands with an option cut short or bundled with others, the way the program itself reads it.
 
-`--delete`, `--del`, `--delete-before`, `--delete-during`, `--delete-after`, `--delete-excluded`, `--delete-delay`, `--remove-source-files`
+Not caught: what `git` takes from an alias or from its configuration, `-c` included; plumbing such as `git send-pack`; and a `chmod` that reaches `777` only together with the permissions the file already has (`go+rwx`). `git push --force-with-lease` is let through on purpose: the remote refuses it when the branch has moved since you last fetched.
 
 
 Layer 2 hooks defend against evasion patterns via builtin rules. Structural patterns are handled in two ways:
