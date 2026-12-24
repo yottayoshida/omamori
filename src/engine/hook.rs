@@ -2871,15 +2871,20 @@ const HINT_BASE_UNRESOLVABLE: &str = "Tell the user: omamori could not resolve t
 const HINT_BYPASS_NOT_AUDITED: &str = "Tell the user: the break-glass bypass for this rule is active, but omamori could not record its use in the audit log, and `[audit] strict = true` refuses an unrecorded bypass. The warnings that come with this block say why the audit log could not be written.";
 
 /// The `hint` lines for a blocked command: `explain_hint` (how the user can see
-/// why), and — when `rule` is one break-glass can lift — how to bypass it. Both
-/// commands are refused to an AI agent, so the agent is told to pass them on.
+/// why), and how to bypass `rule` with break-glass or, for one of the user's
+/// own, which break-glass does not take, how to switch it off. The commands are
+/// refused to an AI agent, so the agent is told to pass them on.
 pub(crate) fn block_hints(explain_hint: String, rule: Option<&str>) -> Vec<String> {
     let mut hints = vec![explain_hint];
-    if let Some(rule) = rule.filter(|rule| !crate::break_glass::is_non_bypassable(rule)) {
-        hints.push(format!(
-            "Tell the user: if this is a false positive, they can run `omamori break-glass --rule {}` in their own terminal to bypass it for 1h.",
+    match rule {
+        Some(rule) if !config::core_rule_names().contains(&rule) => hints.push(format!(
+            "Tell the user: this is a rule from their own config. If this is a false positive, they can run `omamori config disable {}` in their own terminal to switch it off.",
             quote_for_paste(rule)
-        ));
+        )),
+        Some(rule) if !crate::break_glass::is_non_bypassable(rule) => hints.push(format!(
+            "Tell the user: if this is a false positive, they can run `omamori break-glass --rule {rule}` in their own terminal to bypass it for 1h.",
+        )),
+        _ => {}
     }
     hints
 }
@@ -6357,13 +6362,21 @@ mod block_hint_tests {
 
     #[test]
     fn a_rule_break_glass_cannot_lift_is_not_offered_break_glass() {
-        for rule in non_bypassable_rules() {
+        let of_ones_own = "my rule; x";
+        for rule in non_bypassable_rules().iter().chain([&of_ones_own]) {
             let hints = block_hints(explain_hint("omamori uninstall"), Some(rule));
             assert!(
                 hints.iter().all(|hint| !hint.contains("break-glass")),
                 "{rule}: {hints:?}"
             );
         }
+        let hints = block_hints(explain_hint("rm -rf /tmp/x"), Some(of_ones_own));
+        assert!(
+            hints
+                .iter()
+                .any(|hint| hint.contains("`omamori config disable 'my rule; x'`")),
+            "{hints:?}"
+        );
         let hints = block_hints(explain_hint("rm -rf /tmp/x"), Some("rm-recursive-to-trash"));
         assert!(
             hints.iter().any(|hint| hint.contains(
@@ -6436,16 +6449,5 @@ mod block_hint_tests {
         assert!(!has_unquoted_metacharacter(pasted), "{pasted:?}");
         assert_eq!(shell_words::split(pasted).unwrap()[3..], argv, "{pasted:?}");
         assert!(argv_explain_hint(&["git", "commit", "-m", "use `x`"]).contains("<the command>"));
-    }
-
-    #[test]
-    fn a_rule_name_in_the_break_glass_hint_pastes_as_one_word() {
-        let hints = block_hints(explain_hint("rm -rf /tmp/x"), Some("my rule; x"));
-        assert!(
-            hints
-                .iter()
-                .any(|hint| hint.contains("`omamori break-glass --rule 'my rule; x'`")),
-            "{hints:?}"
-        );
     }
 }

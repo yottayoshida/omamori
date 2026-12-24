@@ -501,54 +501,47 @@ fn apply_user_overrides(
     warnings: &mut Vec<String>,
 ) {
     if rule.is_builtin {
-        // Core rule immutability: only `message` can be customized.
-        // `enabled` immutability can be bypassed via [overrides] section.
-        let has_non_message = ur.command.is_some()
-            || ur.action.is_some()
-            || ur.match_all.is_some()
-            || ur.match_any.is_some()
-            || ur.destination.is_some();
-
-        let has_enabled_override = ur.enabled.is_some();
-
-        // Check if [overrides] section has an explicit entry for this rule
-        let has_overrides_entry = overrides.contains_key(&rule.name);
-
-        if has_non_message {
-            // Check action specifically for upgrade vs downgrade
-            if let Some(action) = &ur.action {
-                if action.defense_level() < rule.action.defense_level() {
-                    warnings.push(format!(
-                        "rule `{}` is a core safety rule — action downgrade from `{}` to `{}` \
-                         is not allowed. Override ignored.",
-                        rule.name,
-                        rule.action.as_str(),
-                        action.as_str()
-                    ));
-                } else if action.defense_level() >= rule.action.defense_level()
-                    && action != &rule.action
-                {
-                    // Same or higher defense level — allow action upgrade
-                    rule.action = action.clone();
-                }
-                // Same action — no warning needed
+        let mut ignored = Vec::new();
+        match &ur.action {
+            Some(ActionKind::Block) => rule.action = ActionKind::Block,
+            // Not "of the same defense level or higher": a `git reset` rule set
+            // to `trash` stashes nothing, an `rm` rule set to `stash-then-exec`
+            // runs the real `rm`, and one set to `move-to` has no destination
+            // here and would be switched off.
+            Some(action) if *action != rule.action => {
+                ignored.push(format!("`action = \"{}\"`", action.as_str()));
             }
-
-            // Warn about other non-message field overrides
-            if ur.command.is_some()
-                || ur.match_all.is_some()
-                || ur.match_any.is_some()
-                || ur.destination.is_some()
-            {
-                warnings.push(format!(
-                    "rule `{}` is a core safety rule. Only `message` can be customized. \
-                     Other overrides (`command`, `match_all`, `match_any`, `destination`) are ignored.",
-                    rule.name
-                ));
+            _ => {}
+        }
+        for (field, is_set) in [
+            ("command", ur.command.is_some()),
+            ("subcommand", ur.subcommand.is_some()),
+            ("match_all", ur.match_all.is_some()),
+            ("match_any", ur.match_any.is_some()),
+            ("destination", ur.destination.is_some()),
+        ] {
+            if is_set {
+                ignored.push(format!("`{field}`"));
             }
         }
+        if !ignored.is_empty() {
+            let mut warning = format!(
+                "rule `{}` is a core safety rule. Only `message` and `action = \"block\"` can be \
+                 set on it; ignored: {}.",
+                rule.name,
+                ignored.join(", ")
+            );
+            if ur.action == Some(ActionKind::MoveTo) {
+                warning.push_str(
+                    " To move files to a directory of your own, see \"Move files to a custom \
+                     directory\" in docs/configuration.md.",
+                );
+            }
+            warnings.push(warning);
+        }
 
-        if has_enabled_override && !has_overrides_entry && ur.enabled == Some(false) {
+        let has_overrides_entry = overrides.contains_key(&rule.name);
+        if !has_overrides_entry && ur.enabled == Some(false) {
             warnings.push(format!(
                 "rule `{}` is a core safety rule and cannot be disabled via config. \
                  Ignored. To override, run `omamori override disable {}` directly in your terminal (not via AI).",
@@ -1012,9 +1005,10 @@ pub fn config_template() -> String {
     let mut out = String::new();
     out.push_str(
         "# omamori config — only write the rules you want to change.\n\
-         # Built-in rules are inherited automatically.\n\
-         # To disable a rule: set enabled = false\n\
-         # To change an action: override the action field\n\
+         # Built-in rules are inherited automatically. On one of them you can set\n\
+         # `message`, and `action = \"block\"` to make it stricter.\n\
+         # What they catch: omamori config list\n\
+         # To switch one off: omamori override disable <rule>\n\
          #\n\
          # Docs: https://github.com/yottayoshida/omamori\n\
          #\n",
@@ -1022,24 +1016,18 @@ pub fn config_template() -> String {
     for rule in &defaults {
         out.push_str("\n# [[rules]]\n");
         out.push_str(&format!("# name = \"{}\"\n", rule.name));
-        out.push_str(&format!("# command = \"{}\"\n", rule.command));
         out.push_str(&format!("# action = \"{}\"\n", rule.action.as_str()));
-        if !rule.match_all.is_empty() {
-            out.push_str(&format!("# match_all = {:?}\n", rule.match_all));
-        }
-        if !rule.match_any.is_empty() {
-            out.push_str(&format!("# match_any = {:?}\n", rule.match_any));
-        }
-        out.push_str("# # enabled = false  # uncomment to disable this rule\n");
     }
     out.push_str(
         "\n# --- Custom rule example ---\n\
+         # Takes effect once the built-in rule is off. Which steps, in which order:\n\
+         # docs/configuration.md, \"Move files to a custom directory\"\n\
          # [[rules]]\n\
          # name = \"rm-to-backup\"\n\
          # command = \"rm\"\n\
          # action = \"move-to\"\n\
          # destination = \"/Users/you/.omamori-quarantine/\"  # under your home directory, not /tmp\n\
-         # match_any = [\"-r\", \"-rf\", \"-fr\", \"--recursive\"]\n\
+         # match_any = [\"-r\", \"-R\", \"--recursive\"]\n\
          # message = \"omamori moved targets to backup instead of deleting\"\n",
     );
     out.push_str(
@@ -1432,57 +1420,58 @@ name = "malformed-no-command"
     }
 
     #[test]
-    fn merge_core_rule_action_downgrade_rejected() {
-        // Trying to downgrade rm-recursive-to-trash from trash to log-only
-        let user_rules = vec![UserRule {
-            name: "rm-recursive-to-trash".to_string(),
-            command: None,
-            action: Some(ActionKind::LogOnly),
-            enabled: None,
-            destination: None,
-            match_all: None,
-            match_any: None,
-            message: None,
-            subcommand: None,
-        }];
-        let mut warnings = Vec::new();
-        let merged = merge_rules(default_rules(), &user_rules, &no_overrides(), &mut warnings);
+    fn a_built_in_rule_stays_on_with_its_own_action_unless_set_to_block() {
+        for built_in in default_rules() {
+            for action in [
+                ActionKind::LogOnly,
+                ActionKind::Trash,
+                ActionKind::MoveTo,
+                ActionKind::StashThenExec,
+                ActionKind::Block,
+            ] {
+                for destination in [None, Some("/Users/you/quarantine".to_string())] {
+                    let refused = action != ActionKind::Block && action != built_in.action;
+                    let ignored = refused || destination.is_some();
+                    let user_rules = vec![UserRule {
+                        name: built_in.name.clone(),
+                        command: None,
+                        action: Some(action.clone()),
+                        enabled: None,
+                        destination,
+                        match_all: None,
+                        match_any: None,
+                        message: None,
+                        subcommand: None,
+                    }];
+                    let mut warnings = Vec::new();
+                    let mut merged =
+                        merge_rules(default_rules(), &user_rules, &no_overrides(), &mut warnings);
+                    validate_rules(&mut merged, &mut warnings);
 
-        let rule = merged
-            .iter()
-            .find(|r| r.name == "rm-recursive-to-trash")
-            .unwrap();
-        assert_eq!(rule.action, ActionKind::Trash); // stays at original
-        assert!(
-            warnings
-                .iter()
-                .any(|w: &String| w.contains("action downgrade")),
-            "expected downgrade warning, got: {warnings:?}"
-        );
-    }
-
-    #[test]
-    fn merge_core_rule_action_upgrade_allowed() {
-        // Upgrading rm-recursive-to-trash from trash to block is allowed
-        let user_rules = vec![UserRule {
-            name: "rm-recursive-to-trash".to_string(),
-            command: None,
-            action: Some(ActionKind::Block),
-            enabled: None,
-            destination: None,
-            match_all: None,
-            match_any: None,
-            message: None,
-            subcommand: None,
-        }];
-        let mut warnings = Vec::new();
-        let merged = merge_rules(default_rules(), &user_rules, &no_overrides(), &mut warnings);
-
-        let rule = merged
-            .iter()
-            .find(|r| r.name == "rm-recursive-to-trash")
-            .unwrap();
-        assert_eq!(rule.action, ActionKind::Block); // upgraded
+                    let rule = merged.iter().find(|r| r.name == built_in.name).unwrap();
+                    let expected = match action {
+                        ActionKind::Block => &ActionKind::Block,
+                        _ => &built_in.action,
+                    };
+                    let case = format!("{} set to {action:?}: {warnings:?}", rule.name);
+                    assert!(rule.enabled, "{case}");
+                    assert_eq!(&rule.action, expected, "{case}");
+                    assert_eq!(warnings.len(), usize::from(ignored), "{case}");
+                    let warning = warnings.concat();
+                    let named = format!("`action = \"{}\"`", action.as_str());
+                    assert_eq!(
+                        warning.contains(&format!("ignored: {named}")),
+                        refused,
+                        "{case}"
+                    );
+                    assert_eq!(
+                        warning.contains("Move files to a custom directory"),
+                        refused && action == ActionKind::MoveTo,
+                        "{case}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]
@@ -1776,8 +1765,8 @@ name = "malformed-no-command"
     /// `config add`'s DI-13 shadow-rejection relies on) would silently miss
     /// it: `config add <that-name> ...` would pass the shadow check, get
     /// merged into the existing builtin rule via `apply_user_overrides`'s
-    /// `is_builtin` branch (which only honors `message`, silently ignoring
-    /// `command`/`action`/`match_any`), and `config add` would report
+    /// `is_builtin` branch (which only honors `message` and `action = "block"`),
+    /// and `config add` would report
     /// success for a rule that never actually takes effect. A type-level fix
     /// (deriving `core_rule_names()` from `default_rules()`) would require
     /// changing its `Vec<&'static str>` return type, which touches
