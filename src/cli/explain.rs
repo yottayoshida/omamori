@@ -397,6 +397,7 @@ mod tests {
     use super::*;
 
     #[test]
+    #[serial_test::serial(home_env)] // reads the config of whatever HOME is set
     fn layer1_no_rule_match_is_allow() {
         let parts = vec!["ls".to_string(), "/tmp".to_string()];
         let result = evaluate_layer1(&parts, None, Some(std::path::Path::new("/test-base")));
@@ -406,6 +407,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial(home_env)] // reads the config of whatever HOME is set
     fn layer1_reports_block_for_a_git_reset_whose_global_option_the_stash_cannot_follow() {
         let parts: Vec<String> = ["git", "-c", "core.worktree=/b", "reset", "--hard"]
             .iter()
@@ -426,6 +428,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial(home_env)] // reads the config of whatever HOME is set
     fn layer1_rm_recursive_matches_rule() {
         let parts = vec!["rm".to_string(), "-rf".to_string(), "/tmp/test".to_string()];
         let result = evaluate_layer1(&parts, None, Some(std::path::Path::new("/test-base")));
