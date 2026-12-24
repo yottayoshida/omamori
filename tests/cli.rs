@@ -9107,3 +9107,61 @@ fn an_ai_plain_rm_through_exec_removes_the_file() {
     assert!(last.contains("\"action\":\"passthrough\""), "{last}");
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn an_ai_rm_under_a_move_to_rule_keeps_every_file_whose_name_differs_only_in_case() {
+    // Not under temp_dir(): macOS resolves it below `/private`, where a
+    // destination is refused, and a source there can be on another volume.
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("target/test-scratch")
+        .join(format!("move-to-case-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    let home = root.join("home");
+    let quarantine = root.join("quarantine");
+    let config = home.join(".config/omamori/config.toml");
+    fs::create_dir_all(config.parent().unwrap()).unwrap();
+    fs::create_dir_all(&quarantine).unwrap();
+    // `-f` alone: with `-r` the built-in rule matches first and sends the files
+    // to the real Trash.
+    fs::write(
+        &config,
+        format!(
+            "[[rules]]\nname = \"rm-to-backup\"\ncommand = \"rm\"\naction = \"move-to\"\n\
+             destination = \"{}\"\nmatch_any = [\"-f\"]\n",
+            quarantine.display()
+        ),
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&config, fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    for (path, payload) in [("a/foo", "first"), ("b/Foo", "second")] {
+        let file = root.join(path);
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(file, payload).unwrap();
+    }
+
+    let output = exec_as_ai(&root, &home, &["rm", "-f", "a/foo", "b/Foo"], &[]);
+
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(0), "{stderr}");
+    assert!(stderr.contains("2 target(s) moved"), "{stderr}");
+    let staged: Vec<PathBuf> = fs::read_dir(&quarantine)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .collect();
+    assert_eq!(staged.len(), 1, "{staged:?}");
+    let mut payloads: Vec<String> = fs::read_dir(&staged[0])
+        .unwrap()
+        .map(|entry| fs::read_to_string(entry.unwrap().path()).unwrap())
+        .collect();
+    payloads.sort();
+    assert_eq!(payloads, ["first", "second"]);
+    let rows = audit_rows_in(&home);
+    let last = rows.last().unwrap();
+    assert_eq!(last["action"], "move-to", "{last}");
+    assert_eq!(last["target_count"], 2, "{last}");
+    let _ = fs::remove_dir_all(&root);
+}
