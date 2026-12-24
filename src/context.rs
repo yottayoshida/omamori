@@ -4,7 +4,7 @@ use std::path::{Component, Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use crate::rules::{ActionKind, CommandInvocation, RuleConfig};
+use crate::rules::{ActionKind, CommandInvocation, RuleConfig, gives};
 
 // ---------------------------------------------------------------------------
 // Public types
@@ -399,7 +399,8 @@ fn effective_regenerable_paths(paths: &[String]) -> Vec<String> {
 ///      what it resolves to, resolved the way the kernel resolves it — is
 ///      regenerable, or, for a trash rule, below the user's temporary
 ///      directory. Never when the working directory is unresolvable.
-///    - for any other rule, a regenerable target that canonicalizes is enough.
+///    - for any other rule, a regenerable target that canonicalizes is enough,
+///      but `git clean` needs every target to be regenerable.
 /// 4. Otherwise → keep original
 ///
 /// For the protected check and for rules other than `rm`, relative target
@@ -475,6 +476,16 @@ pub fn evaluate_context(
     }
 
     let effective_regenerable = effective_regenerable_paths(&config.regenerable_paths);
+    let regenerable = |target: &&str| {
+        matches_any_pattern(&resolve_path(target, base).0, &effective_regenerable).is_some()
+    };
+    // Not on one of several, as for the rules below: `git clean` removes them all.
+    if rule.command == "git" && !targets.iter().all(regenerable) {
+        return ContextEvaluation {
+            action_override: None,
+            reason: NO_PATTERN_REASON.to_string(),
+        };
+    }
     if rule.command != "rm" {
         return any_target_regenerable(&targets, base, &effective_regenerable);
     }
@@ -809,10 +820,10 @@ fn evaluate_git_context_in_dir(
         });
     }
 
-    let args: Vec<&str> = invocation.args.iter().map(String::as_str).collect();
+    let git = invocation.git_command()?;
 
     // git reset --hard: check for uncommitted changes
-    if args.contains(&"reset") && args.contains(&"--hard") {
+    if git.subcommand == "reset" && gives(&git.options, &[], &["hard"]) {
         return match git_status_porcelain(detector_env_keys, config.timeout_ms, cwd, injected_env) {
             Ok(output) if output.trim().is_empty() => Some(ContextEvaluation {
                 action_override: Some(ActionKind::LogOnly),
@@ -830,19 +841,19 @@ fn evaluate_git_context_in_dir(
     }
 
     // git clean with force flag: check for untracked files
-    let expanded_args = crate::rules::expand_short_flags(&invocation.args);
-    let has_force = expanded_args.iter().any(|a| a == "-f" || a == "--force");
+    let forced_clean = git.subcommand == "clean" && gives(&git.options, &['f'], &["force"]);
     // `git status --porcelain` does not list ignored files, so "no untracked
-    // files" says nothing about what `-x` / `-X` would delete (`.env`, ...).
-    let removes_ignored = expanded_args.iter().any(|a| a == "-x" || a == "-X");
-    if args.contains(&"clean") && has_force && removes_ignored {
+    // files" says nothing about what `-x` / `-X`, or an `-e '!.env'`, would delete.
+    let removes_ignored = gives(&git.options, &['x', 'X'], &[])
+        || invocation.args.iter().any(|arg| arg.contains('!'));
+    if forced_clean && removes_ignored {
         return Some(ContextEvaluation {
             action_override: None,
-            reason: "git clean -x/-X also removes ignored files; keeping original action"
+            reason: "git clean -x/-X, or a `!` pattern, also removes ignored files; keeping original action"
                 .to_string(),
         });
     }
-    if args.contains(&"clean") && has_force {
+    if forced_clean {
         return match git_status_porcelain(detector_env_keys, config.timeout_ms, cwd, injected_env) {
             Ok(output) => {
                 let has_untracked = output.lines().any(|line| line.starts_with("??"));
@@ -1307,6 +1318,8 @@ mod tests {
             // option's value: neither is a path the command deletes.
             &["push", "--force", "origin", "target"][..],
             &["clean", "-fd", "-e", "node_modules"][..],
+            &["clean", "-dfe", "node_modules"][..],
+            &["clean", "-fd", "--excl", "node_modules"][..],
         ] {
             let eval = evaluate_context(&git_invocation(args), &reset, &test_config(), Some(&base));
             assert_eq!(eval.action_override, None, "{args:?}: {}", eval.reason);
@@ -1321,18 +1334,25 @@ mod tests {
             vec!["-f".to_string()],
             None,
         );
-        let eval = evaluate_context(
-            &git_invocation(&["clean", "-fd", "node_modules"]),
-            &clean,
-            &test_config(),
-            Some(&base),
-        );
-        assert_eq!(
-            eval.action_override,
-            Some(ActionKind::LogOnly),
-            "{}",
-            eval.reason
-        );
+        for (args, expected) in [
+            (
+                &["clean", "-fd", "node_modules"][..],
+                Some(ActionKind::LogOnly),
+            ),
+            (
+                &["clean", "-fd", "node_modules", "target"][..],
+                Some(ActionKind::LogOnly),
+            ),
+            (
+                &["clean", "-fd", "src", "--", "node_modules"][..],
+                Some(ActionKind::Block),
+            ),
+            (&["clean", "-fd", "node_modules", "--", "docs"][..], None),
+            (&["clean", "-fd", "docs", "--", "node_modules"][..], None),
+        ] {
+            let eval = evaluate_context(&git_invocation(args), &clean, &test_config(), Some(&base));
+            assert_eq!(eval.action_override, expected, "{args:?}: {}", eval.reason);
+        }
     }
 
     // --- #460: an unresolvable base ---
@@ -1995,7 +2015,15 @@ mod tests {
         // `git status --porcelain` lists no ignored files, so a repo with no
         // untracked files can still lose `.env` to `git clean -x`.
         let dir = committed_repo();
-        for args in [&["clean", "-fdx"][..], &["clean", "-f", "-X"][..]] {
+        for args in [
+            &["clean", "-fdx"][..],
+            &["clean", "-f", "-X"][..],
+            &["clean", "-f", "-xe.x"][..],
+            &["clean", "-f", "-e", "--", "-x"][..],
+            &["clean", "-f", "-e!.env"][..],
+            &["clean", "-f", "--excl", "!.env"][..],
+            &["clean", "-fdx", "--", ".", "reset", "--hard"][..],
+        ] {
             let eval = evaluate_git_context_in_dir(
                 &git_invocation(args),
                 &git_config(),
@@ -2007,15 +2035,45 @@ mod tests {
             assert_eq!(eval.action_override, None, "{args:?}: {}", eval.reason);
         }
         // Control: without -x/-X the same clean repo still downgrades.
-        let eval = evaluate_git_context_in_dir(
-            &git_invocation(&["clean", "-fd"]),
-            &git_config(),
-            &[],
-            Some(&dir),
-            &[],
-        )
-        .expect("git commands are evaluated");
-        assert_eq!(eval.action_override, Some(ActionKind::LogOnly));
+        for args in [
+            &["clean", "-fd"][..],
+            &["clean", "-fd", "-ex"][..],
+            &["clean", "-f", "--", "-x"][..],
+        ] {
+            let eval = evaluate_git_context_in_dir(
+                &git_invocation(args),
+                &git_config(),
+                &[],
+                Some(&dir),
+                &[],
+            )
+            .expect("git commands are evaluated");
+            assert_eq!(
+                eval.action_override,
+                Some(ActionKind::LogOnly),
+                "{args:?}: {}",
+                eval.reason
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn git_context_does_not_downgrade_a_force_push_of_a_branch_named_clean() {
+        let dir = committed_repo();
+        for args in [
+            &["push", "--force", "origin", "clean"][..],
+            &["push", "-f", "origin", "reset", "--hard"][..],
+        ] {
+            let eval = evaluate_git_context_in_dir(
+                &git_invocation(args),
+                &git_config(),
+                &[],
+                Some(&dir),
+                &[],
+            );
+            assert_eq!(eval.and_then(|eval| eval.action_override), None, "{args:?}");
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -2039,14 +2097,20 @@ mod tests {
             .status()
             .unwrap();
 
-        let inv = CommandInvocation::new(
-            "git".to_string(),
-            vec!["reset".to_string(), "--hard".to_string()],
-        );
-        let result = evaluate_git_context_in_dir(&inv, &git_config(), &[], Some(&dir), &[]);
-        assert!(result.is_some());
-        let eval = result.unwrap();
-        assert_eq!(eval.action_override, Some(ActionKind::LogOnly));
+        for option in ["--hard", "--har"] {
+            let eval = evaluate_git_context_in_dir(
+                &git_invocation(&["reset", option]),
+                &git_config(),
+                &[],
+                Some(&dir),
+                &[],
+            );
+            assert_eq!(
+                eval.and_then(|eval| eval.action_override),
+                Some(ActionKind::LogOnly),
+                "{option}"
+            );
+        }
 
         let _ = std::fs::remove_dir_all(&dir);
     }

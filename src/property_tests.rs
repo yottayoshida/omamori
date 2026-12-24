@@ -58,10 +58,8 @@
 //!   1. [`cross_layer_layer1_destructive_implies_layer2_blocks`] — the core
 //!      one-way implication.
 //!   2. [`generator_emits_only_destructive_cores`] — sanity guard against
-//!      `default_rules()` drifting away from generator coverage. If a
-//!      built-in rule's `match_any` is tightened (e.g. `-fr` is removed
-//!      from `rm-recursive-to-trash`), this property fires and forces the
-//!      generator to be updated in lockstep.
+//!      `default_rules()` drifting away from generator coverage: a core
+//!      that no rule stops would make the implication hold for nothing.
 //!
 //! ## Companion unit test
 //!
@@ -164,30 +162,16 @@ fn arb_path() -> impl Strategy<Value = String> {
 // Per-program destructive core generators
 // ----------------------------------------------------------------------
 
-/// `rm` with a flag combination that hits `rm-recursive-to-trash` rule
-/// (`match_any: ["-r", "-rf", "-fr", "--recursive"]`). Includes the
-/// reordered-flag forms `-r -f` / `-f -r`: `shell_words` preserves token
-/// order, so these tokenize to two args while `-rf` / `-fr` tokenize to
-/// one. The rule must match both shapes.
-///
-/// Note 1: `-Rf` / `-fR` / `-R` (uppercase) is intentionally excluded —
-/// the built-in rule does not list `-R` in `match_any`, so those forms
-/// are a known Layer 1 hole tracked separately. Including them would only
-/// widen the antecedent-false (vacuous) part of the implication and
-/// dilute coverage.
-///
-/// Note 2 (drift signal): `generator_emits_only_destructive_cores` fires
-/// when `rm-recursive-to-trash`'s coverage genuinely collapses — for
-/// example if BOTH `-r` AND `--recursive` are dropped from `match_any`,
-/// or if the rule's `command` is renamed away from `rm`. Removing only
-/// the multi-character bundles `-rf` / `-fr` is NOT enough to trip the
-/// guard, because `rules::expand_short_flags` decomposes them into `-r`
-/// and `-f` and the rule still matches via the surviving `-r`.
+/// `rm` with a flag combination that hits the `rm-recursive-to-trash` rule.
+/// Includes the reordered-flag forms `-r -f` / `-f -r`: `shell_words`
+/// preserves token order, so these tokenize to two args while `-rf` / `-fr`
+/// tokenize to one. The rule must match both shapes.
 fn arb_rm_core() -> impl Strategy<Value = (String, Vec<String>)> {
     let flag_combo = prop_oneof![
         Just(vec!["-rf".to_string()]),
         Just(vec!["-fr".to_string()]),
         Just(vec!["-r".to_string()]),
+        Just(vec!["-R".to_string()]),
         Just(vec!["-r".to_string(), "-f".to_string()]),
         Just(vec!["-f".to_string(), "-r".to_string()]),
         Just(vec!["--recursive".to_string()]),
@@ -237,8 +221,7 @@ fn arb_git_push_force_core() -> impl Strategy<Value = (String, Vec<String>)> {
 }
 
 /// `git clean -f` / `git clean --force` (git-clean-force-block rule).
-/// `match_all: ["clean"]`, `match_any: ["-f", "--force"]`. Force is required
-/// because vanilla `git clean` is a no-op for safety.
+/// `match_all: ["clean"]`, `match_any: ["-f", "--force"]`.
 fn arb_git_clean_force_core() -> impl Strategy<Value = (String, Vec<String>)> {
     let force_flag = prop_oneof![Just("-f".to_string()), Just("--force".to_string())];
     let extra_flag = prop_oneof![
@@ -562,11 +545,9 @@ proptest! {
 
     /// Generator sanity guard: every emitted core IS destructive at Layer 1.
     ///
-    /// This pins the generator against `default_rules()` drift. If a future
-    /// PR removes a flag from a built-in rule's `match_any` (e.g. drops
-    /// `-fr` from `rm-recursive-to-trash`), this property fires and forces
-    /// the generator to be updated rather than silently emitting cores
-    /// where the implication's antecedent is false (vacuous coverage).
+    /// This pins the generator against `default_rules()` drift: without it, a
+    /// core that no rule stops would be emitted silently and leave the
+    /// implication's antecedent false (vacuous coverage).
     #[test]
     fn generator_emits_only_destructive_cores(case in arb_case()) {
         let config = Config::default();

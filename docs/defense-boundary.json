@@ -55,6 +55,14 @@
       "verified_by": "`omamori test`, CI, hook integration"
     },
     {
+      "id": "covered-command-other-spelling",
+      "category": "caught",
+      "surface": "The commands above in another spelling: an option cut short or bundled, `rm -R`, a `+` refspec, `chmod a+rwx`",
+      "layer1": "supported",
+      "layer2": "supported",
+      "verified_by": "Hook integration, `built_in_rules_stop_what_they_name_however_the_program_lets_it_be_written`"
+    },
+    {
       "id": "full-path-execution",
       "category": "caught",
       "surface": "Full-path execution (`/bin/rm -rf`)",
@@ -173,6 +181,20 @@
       "surface": "Commands outside the curated rule set",
       "reason": "omamori guards a narrow set of known destructive patterns, not arbitrary commands",
       "reference": "[Security Model](#security-model)"
+    },
+    {
+      "id": "git-push-force-with-lease",
+      "category": "out_of_scope",
+      "surface": "`git push --force-with-lease`",
+      "reason": "The remote refuses it when the branch has moved since the last fetch",
+      "reference": "[How omamori works](how-it-works.md#what-it-blocks)"
+    },
+    {
+      "id": "force-push-from-git-configuration",
+      "category": "out_of_scope",
+      "surface": "A force push that `git` takes from an alias or from its configuration, `-c` included, or that plumbing makes (`git send-pack`)",
+      "reason": "The configuration also comes from files and variables that are not on the command line; a rule reads the options and refspecs of `git push`",
+      "reference": "[How omamori works](how-it-works.md#what-it-blocks)"
     },
     {
       "id": "ai-overwrites-user-files-native-tools",

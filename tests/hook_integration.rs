@@ -2314,6 +2314,120 @@ const HOOK_DECISION_CASES: &[(&str, Decision, &str)] = &[
         Decision::Allow,
         "command-lookup-allow",
     ),
+    ("rm -R build", Decision::Block, "rm-capital-r-block"),
+    (
+        "git reset --har",
+        Decision::Block,
+        "git-reset-cut-short-block",
+    ),
+    (
+        "git reset --rec --har",
+        Decision::Block,
+        "git-reset-after-another-cut-short-block",
+    ),
+    (
+        "git clean -d --forc",
+        Decision::Block,
+        "git-clean-cut-short-block",
+    ),
+    (
+        "git clean -i --end-of-options . -n",
+        Decision::Block,
+        "git-clean-end-of-options-block",
+    ),
+    (
+        "git clean -dfe.x",
+        Decision::Block,
+        "git-clean-bundle-with-value-block",
+    ),
+    (
+        "git clean -di",
+        Decision::Block,
+        "git-clean-interactive-block",
+    ),
+    (
+        "git push origin +main",
+        Decision::Block,
+        "git-push-plus-refspec-block",
+    ),
+    (
+        "git push --mirror origin",
+        Decision::Block,
+        "git-push-mirror-block",
+    ),
+    (
+        "git push -4f origin main",
+        Decision::Block,
+        "git-push-bundle-with-digit-block",
+    ),
+    (
+        "git push -o -- --mirror origin",
+        Decision::Block,
+        "git-push-option-value-block",
+    ),
+    (
+        "sudo git -C repo push origin +main",
+        Decision::Block,
+        "git-push-plus-refspec-behind-sudo-block",
+    ),
+    (
+        "rsync -a --delete-ex a b",
+        Decision::Block,
+        "rsync-delete-cut-short-block",
+    ),
+    (
+        "rsync -a --remove-sent-files a b",
+        Decision::Block,
+        "rsync-remove-sent-files-block",
+    ),
+    ("chmod 0777 f", Decision::Block, "chmod-0777-block"),
+    (
+        "chmod -R a+rwx d",
+        Decision::Block,
+        "chmod-symbolic-777-block",
+    ),
+    (
+        "chmod u+x,=777 f",
+        Decision::Block,
+        "chmod-numeric-clause-block",
+    ),
+    (
+        "git reset HEAD -- --har",
+        Decision::Allow,
+        "git-reset-path-operand-allow",
+    ),
+    ("git clean -nd", Decision::Allow, "git-clean-dry-run-allow"),
+    (
+        "git grep -i clean",
+        Decision::Allow,
+        "git-grep-for-clean-allow",
+    ),
+    (
+        "git stash push -mfix-1",
+        Decision::Allow,
+        "git-stash-push-allow",
+    ),
+    (
+        "git push --force-with-lease origin main",
+        Decision::Allow,
+        "git-push-force-with-lease-allow",
+    ),
+    (
+        "git fetch origin +refs/heads/*:refs/remotes/origin/*",
+        Decision::Allow,
+        "git-fetch-plus-refspec-allow",
+    ),
+    ("chmod 1777 d", Decision::Allow, "chmod-sticky-allow"),
+    (
+        "chmod u=rwx,go=rx d",
+        Decision::Allow,
+        "chmod-symbolic-755-allow",
+    ),
+    (
+        "chmod 644 data/env=raw/index",
+        Decision::Allow,
+        "chmod-file-name-with-equals-allow",
+    ),
 ];
 
 /// Per-category minimum floors for `meta-pattern-*` HOOK_DECISION_CASES

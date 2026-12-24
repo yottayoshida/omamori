@@ -61,3 +61,6 @@ links, and expanded `~` from `HOME`. One regenerable target let every other targ
   guide for them, which is left for a separate decision.
 - A mount point placed inside the temporary directory, and a swap between the check and `rm`
   (T10), remain residual risks.
+
+**Update (#614, 2026-12-23)**: `git clean` is now downgraded only when every path given to it is
+regenerable. Links are still left for a separate decision, for all four commands.

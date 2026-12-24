@@ -6,6 +6,12 @@ pub struct CommandInvocation {
     pub args: Vec<String>,
 }
 
+pub(crate) struct GitCommand<'a> {
+    pub(crate) subcommand: &'a str,
+    pub(crate) options: Vec<&'a str>,
+    pub(crate) operands: Vec<&'a str>,
+}
+
 impl CommandInvocation {
     pub fn new(program: String, args: Vec<String>) -> Self {
         Self { program, args }
@@ -36,22 +42,61 @@ impl CommandInvocation {
         if self.args.first().map(String::as_str) != Some("clean") {
             return Vec::new();
         }
-        let rest = &self.args[1..];
-        if let Some(sep) = rest.iter().position(|a| a == "--") {
-            return rest[(sep + 1)..].iter().map(String::as_str).collect();
-        }
-        let mut targets = Vec::new();
-        let mut args = rest.iter();
-        while let Some(arg) = args.next() {
-            match arg.as_str() {
-                "-e" | "--exclude" => {
-                    args.next();
-                }
-                a if a.starts_with('-') => {}
-                a => targets.push(a),
+        self.git_command()
+            .map(|git| git.operands)
+            .unwrap_or_default()
+    }
+
+    pub(crate) fn git_command(&self) -> Option<GitCommand<'_>> {
+        let mut words = self.args.iter().map(String::as_str);
+        let subcommand = loop {
+            let word = words.next()?;
+            if !word.starts_with('-') {
+                break word;
+            }
+            if GIT_GLOBAL_OPTIONS_WITH_VALUE.contains(&word) {
+                words.next();
+            }
+        };
+        // Not one list for every subcommand: `--rec` is `--receive-pack` to a push,
+        // and to a reset it is `--recurse-submodules`, which takes no next word.
+        let (letters, long): (&[char], &[&str]) = match subcommand {
+            "clean" => (&['e'], &["--exclude"]),
+            "push" => (
+                &['o'],
+                &["--exec", "--push-option", "--receive-pack", "--repo"],
+            ),
+            _ => (&[], &[]),
+        };
+        let (mut options, mut operands) = (Vec::new(), Vec::new());
+        while let Some(word) = words.next() {
+            if word == "--" || word == "--end-of-options" {
+                operands.extend(words);
+                break;
+            }
+            if !word.starts_with('-') {
+                operands.push(word);
+                continue;
+            }
+            // Not read on into the value an option takes: `-e -n` is no dry run,
+            // and the options do not end at the `--` of `-e --`.
+            let value = if word.starts_with("--") {
+                long.iter()
+                    .any(|option| option.starts_with(word))
+                    .then_some(word.len())
+            } else {
+                word.find(letters).map(|at| at + 1)
+            };
+            options.push(&word[..value.unwrap_or(word.len())]);
+            if value == Some(word.len()) {
+                words.next();
             }
         }
-        targets
+        Some(GitCommand {
+            subcommand,
+            options,
+            operands,
+        })
     }
 
     /// Read the global options a `git` invocation carries before its
@@ -105,6 +150,17 @@ fn non_flag_args(args: &[String]) -> Vec<&str> {
             .collect()
     }
 }
+
+const GIT_GLOBAL_OPTIONS_WITH_VALUE: &[&str] = &[
+    "-C",
+    "-c",
+    "--git-dir",
+    "--work-tree",
+    "--namespace",
+    "--config-env",
+    "--attr-source",
+    "--shallow-file",
+];
 
 /// git(1) global options that touch none of the repository, work tree,
 /// index, config or executable location a command acts on. Anything else
@@ -285,17 +341,143 @@ pub fn match_rule<'a>(
     rules: &'a [RuleConfig],
     invocation: &CommandInvocation,
 ) -> Option<&'a RuleConfig> {
-    rules
+    let mut enabled = rules.iter().filter(|rule| rule.enabled);
+    let by_words = enabled.clone().find(|rule| rule_matches(rule, invocation));
+    let by_effect =
+        built_in_rule_by_effect(invocation).and_then(|name| enabled.find(|rule| rule.name == name));
+    // Not the first that matches: words count anywhere on the line, so
+    // `git clean -fdx -- reset --hard` is a reset too, stashed for and then run.
+    // A tie goes to the words, which a rule of the user's own may hold.
+    [by_effect, by_words]
+        .into_iter()
+        .flatten()
+        .max_by_key(|rule| rule.action.defense_level())
+}
+
+// Not as more words in the rules: `-i` for `git clean -i` would stop
+// `git grep -i clean`. And not only what the words miss: they may have matched
+// a weaker rule.
+fn built_in_rule_by_effect(invocation: &CommandInvocation) -> Option<&'static str> {
+    let words: Vec<&str> = invocation.args.iter().map(String::as_str).collect();
+    match invocation.program.as_str() {
+        "rm" => {
+            let options = words.split(|word| *word == "--").next()?;
+            gives(options, &['r', 'R'], &["recursive"]).then_some("rm-recursive-to-trash")
+        }
+        "chmod" => words
+            .iter()
+            .any(|word| gives_everyone_rwx(word))
+            .then_some("chmod-777-block"),
+        "rsync" => (words
+            .iter()
+            .any(|word| *word == "--del" || word.starts_with("--delete"))
+            || gives(&words, &[], &["remove-source-files", "remove-sent-files"]))
+        .then_some("rsync-delete-block"),
+        "git" => {
+            let git = invocation.git_command()?;
+            let gives = |letters: &[char], long: &[&str]| gives(&git.options, letters, long);
+            match git.subcommand {
+                "reset" => gives(&[], &["hard"]).then_some("git-reset-hard-stash"),
+                // Not only with a force option: `-i` needs none, and nothing
+                // does once a config file sets `clean.requireForce` to false.
+                "clean" => {
+                    let dry_run =
+                        gives(&['n', 'h'], &["dry-run", "help"]) && !gives(&[], &["no-dry-run"]);
+                    (!dry_run).then_some("git-clean-force-block")
+                }
+                "push" => (gives(&['f'], &["force", "mirror"])
+                    || git.operands.iter().any(|refspec| refspec.starts_with('+')))
+                .then_some("git-push-force-block"),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+// No table of how short an option may be cut: the program refuses one that is
+// too short for it.
+pub(crate) fn gives(options: &[&str], letters: &[char], long: &[&str]) -> bool {
+    options
         .iter()
-        .filter(|rule| rule.enabled)
-        .find(|rule| rule_matches(rule, invocation))
+        .any(|option| match option.strip_prefix("--") {
+            Some(name) => !name.is_empty() && long.iter().any(|whole| whole.starts_with(name)),
+            None => option.starts_with('-') && option.contains(letters),
+        })
+}
+
+// Not with the sticky bit, as on `/tmp`: there nobody can remove what is
+// another's.
+fn gives_everyone_rwx(mode: &str) -> bool {
+    u32::from_str_radix(mode, 8)
+        .ok()
+        .or_else(|| symbolic_mode(mode))
+        .is_some_and(|bits| bits & 0o1777 == 0o777)
+}
+
+// Not counting the permissions the file has already: the text does not show
+// them. And not passing over a letter that no mode has: every word of the
+// command comes here, and a file can be named `env=raw/index`.
+fn symbolic_mode(mode: &str) -> Option<u32> {
+    let mut bits = 0;
+    for clause in mode.split(',') {
+        let (who, changes) = clause.split_at(clause.find(['+', '-', '='])?);
+        // Not 0o1777 for a clause that names nobody: chmod keeps back from it
+        // what the umask does, and that is 022 unless someone changed it.
+        let mut classes = if who.is_empty() { 0o1755 } else { 0 };
+        for class in who.chars() {
+            classes |= match class {
+                'u' => 0o700,
+                'g' => 0o070,
+                'o' => 0o007,
+                'a' => 0o1777,
+                _ => return None,
+            };
+        }
+        let (mut change, mut before) = ('+', bits);
+        for (at, c) in changes.char_indices() {
+            let permission = match c {
+                '+' | '-' | '=' => {
+                    (change, before) = (c, bits);
+                    if c == '=' {
+                        bits &= !classes;
+                    }
+                    continue;
+                }
+                'r' => 0o444,
+                'w' => 0o222,
+                'x' | 'X' => 0o111,
+                't' => 0o1000,
+                'u' => ((before >> 6) & 0o7) * 0o111,
+                'g' => ((before >> 3) & 0o7) * 0o111,
+                'o' => (before & 0o7) * 0o111,
+                's' => 0,
+                '0'..='7' if who.is_empty() => {
+                    let octal = u32::from_str_radix(&changes[at..], 8).ok()?;
+                    bits = match change {
+                        '+' => before | octal,
+                        '-' => before & !octal,
+                        _ => octal,
+                    };
+                    break;
+                }
+                _ => return None,
+            };
+            if change == '-' {
+                bits &= !(classes & permission);
+            } else {
+                bits |= classes & permission;
+            }
+        }
+    }
+    Some(bits)
 }
 
 /// Expand combined short flags like `-rfv` into individual flags
 /// `["-rfv", "-r", "-f", "-v"]`, preserving the original.
 /// Only expands when the flag chars are all ASCII alphabetic and there
 /// are at least 2 chars after the leading `-`.
-pub(crate) fn expand_short_flags(args: &[String]) -> Vec<String> {
+fn expand_short_flags(args: &[String]) -> Vec<String> {
     let mut expanded = Vec::with_capacity(args.len());
     // Track which single-letter flags have been emitted to avoid O(n²) contains() checks.
     // Index: 0-25 = a-z, 26-51 = A-Z.
@@ -493,6 +675,244 @@ mod tests {
         );
         let invocation = CommandInvocation::new("git".to_string(), vec!["push".to_string()]);
         assert!(match_rule(&[rule], &invocation).is_none());
+    }
+
+    fn rule_for(rules: &[RuleConfig], line: &str) -> Option<String> {
+        let mut words = line.split(' ').map(String::from);
+        let invocation = CommandInvocation::new(words.next().unwrap(), words.collect());
+        match_rule(rules, &invocation).map(|rule| rule.name.clone())
+    }
+
+    #[test]
+    fn built_in_rules_stop_what_they_name_however_the_program_lets_it_be_written() {
+        for (rule, lines) in [
+            (
+                "rm-recursive-to-trash",
+                &[
+                    "rm -R d",
+                    "rm -Rf d",
+                    "rm -fR d",
+                    "rm --recurs d",
+                    "rm d --r",
+                ][..],
+            ),
+            (
+                "git-reset-hard-stash",
+                &[
+                    "git reset --har",
+                    "git reset --h HEAD",
+                    "git -C x reset -q --ha",
+                    "git reset --rec --har",
+                ][..],
+            ),
+            (
+                "git-clean-force-block",
+                &[
+                    "git clean --forc",
+                    "git clean -d --f",
+                    "git clean -fe.x",
+                    "git clean -dfe.n",
+                    "git clean -i",
+                    "git clean -di",
+                    "git clean --int",
+                    "git clean -d -- -n",
+                    "git clean -d --forc -e -n",
+                    "git clean -d --forc --excl -n",
+                    "git clean -i -n --no-dry-run",
+                    "git clean -fdx -- reset --hard",
+                    "git clean -i -- . reset --hard",
+                    "git clean -i --end-of-options . -n",
+                    "git clean -dfe.x --end-of-options . -n",
+                    "git -C x clean -i",
+                    "git -c clean.requireForce=false clean -d",
+                    "git --config-env clean.requireForce=NO clean",
+                ][..],
+            ),
+            (
+                "git-push-force-block",
+                &[
+                    "git push -4f origin main",
+                    "git push -foci.skip origin main",
+                    "git push origin +main",
+                    "git push origin main +side:side",
+                    "git push -- origin +main",
+                    "git push --mirror origin",
+                    "git push --mi origin",
+                    "git push -o -- --mirror origin",
+                    "git push --push-option -- -4f origin main",
+                    "git push -o reset -o --hard origin +main",
+                    "git push --force -o reset -o --hard origin main",
+                    "git push --repo -- --mirror origin",
+                    "git push --receive-pack -- --mirror origin",
+                    "git push --exec -- --mirror origin",
+                    "git --no-pager push origin +main",
+                    "git -C x push origin +main",
+                    "git --git-dir x --work-tree y push origin +main",
+                    "git --namespace n --attr-source HEAD --shallow-file f push origin +main",
+                ][..],
+            ),
+            (
+                "rsync-delete-block",
+                &[
+                    "rsync -a --delete-b a b",
+                    "rsync -a --delete-du a b",
+                    "rsync -a --delete-de a b",
+                    "rsync -a --delete-a a b",
+                    "rsync -a --delete-e a b",
+                    "rsync -a --rem a b",
+                    "rsync -a --remove-sent-files a b",
+                ][..],
+            ),
+            (
+                "chmod-777-block",
+                &[
+                    "chmod 0777 f",
+                    "chmod -R 00777 d",
+                    "chmod 2777 d",
+                    "chmod =777 f",
+                    "chmod u+x,=777 f",
+                    "chmod a=rx,+222 f",
+                    "chmod +x=777 f",
+                    "chmod -+777 f",
+                    "chmod a+rwx f",
+                    "chmod a=xwr f",
+                    "chmod -R ugo+rwx d",
+                    "chmod u=rwx,go=rwx f",
+                    "chmod a+rw,a+x f",
+                    "chmod a+rwx,g-s d",
+                    "chmod a-s,a+rwx f",
+                    "chmod -R a+rwX d",
+                    "chmod a=rw,+x f",
+                    "chmod u=rwx,go=u f",
+                    "chmod u=rwx,g=u,o=g f",
+                    "chmod o=rwx,ug=o f",
+                    "chmod u=rwx,a=u f",
+                    "chmod a+rwx=u f",
+                    "chmod -x,a+rwx f",
+                ][..],
+            ),
+        ] {
+            for line in lines {
+                assert_eq!(
+                    rule_for(&crate::config::default_rules(), line).as_deref(),
+                    Some(rule),
+                    "{line}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn what_a_built_in_rule_lists_is_read_by_effect_too() {
+        for rule in crate::config::default_rules() {
+            if ["find", "omamori"].contains(&rule.command.as_str()) {
+                continue;
+            }
+            let listed = if rule.match_any.is_empty() {
+                &rule.match_all
+            } else {
+                &rule.match_any
+            };
+            for word in listed {
+                let args = [rule.match_all.clone(), vec![word.clone()]].concat();
+                let invocation = CommandInvocation::new(rule.command.clone(), args);
+                let by_effect = built_in_rule_by_effect(&invocation);
+                assert_eq!(by_effect, Some(rule.name.as_str()), "{invocation:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn built_in_rules_leave_what_they_do_not_name_alone() {
+        for line in [
+            "rm -f bar",
+            "rm -- --r",
+            "git reset --soft HEAD~1",
+            "git reset HEAD -- --har",
+            "git clean -n",
+            "git clean -nd -e.x",
+            "git clean -nd -e -- -x",
+            "git clean -xdn",
+            "git clean --dry d",
+            "git clean -h",
+            "git clean --help",
+            "git grep -i clean",
+            "git grep clean -i",
+            "git log -i --grep clean",
+            "git -C clean status -i",
+            "git stash push -mfix-1",
+            "git push -u origin main",
+            "git push -oci.fast origin main",
+            "git push -o +fast origin main",
+            "git push --force-with-lease origin main",
+            "git push --follow-tags",
+            "git push origin main:side",
+            "git fetch origin +refs/heads/*:refs/remotes/origin/*",
+            "git clone --mirror url",
+            "rsync -a --delay-updates a b",
+            "rsync -a --recursive a b",
+            "rsync -a -- a b",
+            "chmod 755 f",
+            "chmod 1777 d",
+            "chmod a+rwxt d",
+            "chmod a+rx f",
+            "chmod a+r-wx f",
+            "chmod a=rwx,o=rx f",
+            "chmod a+rwx,o-w f",
+            "chmod o+rwx f",
+            "chmod +rwx f",
+            "chmod a+rw f",
+            "chmod g=u f",
+            "chmod a+rwx,-022 f",
+            "chmod u+x,-777 f",
+            "chmod a+w,=755 f",
+            "chmod 644 env=raw/index",
+            "chmod +x auto+worker_max",
+            "chmod +x a+rwx.sh",
+            "chmod +x data+rwx",
+            "chmod 644 u=777",
+        ] {
+            assert_eq!(
+                rule_for(&crate::config::default_rules(), line),
+                None,
+                "{line}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_rule_of_ones_own_yields_to_a_built_in_one_only_where_that_is_stricter() {
+        let block = "git-push-force-block";
+        for (program, word, action, line, expected) in [
+            ("rm", "-R", ActionKind::Block, "rm -R d", "mine"),
+            ("rm", "-R", ActionKind::MoveTo, "rm -R d", "mine"),
+            (
+                "git",
+                "push",
+                ActionKind::LogOnly,
+                "git push o main",
+                "mine",
+            ),
+            (
+                "git",
+                "push",
+                ActionKind::LogOnly,
+                "git push o +main",
+                block,
+            ),
+        ] {
+            let mut rules = crate::config::default_rules();
+            let words = vec![word.to_string()];
+            rules.push(RuleConfig::new(
+                "mine",
+                program,
+                action,
+                words,
+                Vec::new(),
+                None,
+            ));
+            assert_eq!(rule_for(&rules, line).as_deref(), Some(expected), "{line}");
+        }
     }
 
     // --- target_args tests (Fix 1) ---
