@@ -45,6 +45,8 @@ omamori override disable git-push-force-block  # disable a built-in (core rules 
 omamori test                                 # verify policy
 ```
 
+`omamori test` tries `rm -rf`, `git reset --hard`, `git push --force`, `find -delete` and `rsync --delete` as an AI tool would run them, and looks at the action of the rule that matches, before `[context]` changes it. The default action passes, and so does another that protects as well: `block` for any of them, `move-to` for `rm`. Any other action fails, and so does no rule at all or an AI tool that is not detected. It also tries a `find` without `-delete` and an `rsync` without `--delete`, which pass when no rule matches or a rule of your own blocks them. A rule of your own is tried with these commands only, not with every spelling it lists.
+
 Or edit `~/.config/omamori/config.toml` directly. Config is auto-created by `omamori setup` (or `install --hooks`). See `omamori init --stdout` for the full template.
 
 **Configuration examples:**

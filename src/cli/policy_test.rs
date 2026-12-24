@@ -452,6 +452,13 @@ pub(crate) fn context_rows(
     rows
 }
 
+// The default comes first. Not `defense_level`: it puts `stash-then-exec` level
+// with `trash`, and for `rm` that is a stash and then the real `rm`.
+const RM: &[ActionKind] = &[ActionKind::Trash, ActionKind::MoveTo, ActionKind::Block];
+const RESET: &[ActionKind] = &[ActionKind::StashThenExec, ActionKind::Block];
+const BLOCK: &[ActionKind] = &[ActionKind::Block];
+const HARMLESS: &[ActionKind] = &[];
+
 pub fn run_policy_tests(load_result: &ConfigLoadResult) -> Vec<PolicyTestResult> {
     let config = &load_result.config;
     let claude_env = vec![("CLAUDECODE".to_string(), "1".to_string())];
@@ -467,7 +474,7 @@ pub fn run_policy_tests(load_result: &ConfigLoadResult) -> Vec<PolicyTestResult>
                 vec!["-rf".to_string(), "target".to_string()],
             ),
             claude_env.clone(),
-            Some("trash"),
+            RM,
             true,
         ),
         (
@@ -477,7 +484,7 @@ pub fn run_policy_tests(load_result: &ConfigLoadResult) -> Vec<PolicyTestResult>
                 vec!["-rf".to_string(), "target".to_string()],
             ),
             unprotected_env.clone(),
-            None,
+            HARMLESS,
             false,
         ),
         (
@@ -487,7 +494,7 @@ pub fn run_policy_tests(load_result: &ConfigLoadResult) -> Vec<PolicyTestResult>
                 vec!["reset".to_string(), "--hard".to_string()],
             ),
             claude_env.clone(),
-            Some("stash-then-exec"),
+            RESET,
             true,
         ),
         (
@@ -497,7 +504,7 @@ pub fn run_policy_tests(load_result: &ConfigLoadResult) -> Vec<PolicyTestResult>
                 vec!["push".to_string(), "--force".to_string()],
             ),
             claude_env.clone(),
-            Some("block"),
+            BLOCK,
             true,
         ),
         (
@@ -512,7 +519,7 @@ pub fn run_policy_tests(load_result: &ConfigLoadResult) -> Vec<PolicyTestResult>
                 ],
             ),
             claude_env.clone(),
-            Some("block"),
+            BLOCK,
             true,
         ),
         (
@@ -522,7 +529,7 @@ pub fn run_policy_tests(load_result: &ConfigLoadResult) -> Vec<PolicyTestResult>
                 vec![".".to_string(), "-name".to_string(), "*.txt".to_string()],
             ),
             claude_env.clone(),
-            None,
+            HARMLESS,
             true,
         ),
         (
@@ -537,7 +544,7 @@ pub fn run_policy_tests(load_result: &ConfigLoadResult) -> Vec<PolicyTestResult>
                 ],
             ),
             claude_env.clone(),
-            Some("block"),
+            BLOCK,
             true,
         ),
         (
@@ -547,7 +554,7 @@ pub fn run_policy_tests(load_result: &ConfigLoadResult) -> Vec<PolicyTestResult>
                 vec!["-avz".to_string(), "src/".to_string(), "dest/".to_string()],
             ),
             claude_env,
-            None,
+            HARMLESS,
             true,
         ),
         (
@@ -557,7 +564,7 @@ pub fn run_policy_tests(load_result: &ConfigLoadResult) -> Vec<PolicyTestResult>
                 vec!["-rf".to_string(), "target".to_string()],
             ),
             codex_env,
-            Some("trash"),
+            RM,
             true,
         ),
         (
@@ -567,7 +574,7 @@ pub fn run_policy_tests(load_result: &ConfigLoadResult) -> Vec<PolicyTestResult>
                 vec!["-rf".to_string(), "target".to_string()],
             ),
             cursor_env,
-            Some("trash"),
+            RM,
             true,
         ),
         (
@@ -577,7 +584,7 @@ pub fn run_policy_tests(load_result: &ConfigLoadResult) -> Vec<PolicyTestResult>
                 vec!["-rf".to_string(), "target".to_string()],
             ),
             vec![("GEMINI_CLI".to_string(), "1".to_string())],
-            Some("trash"),
+            RM,
             true,
         ),
         (
@@ -587,35 +594,52 @@ pub fn run_policy_tests(load_result: &ConfigLoadResult) -> Vec<PolicyTestResult>
                 vec!["-rf".to_string(), "target".to_string()],
             ),
             vec![("CLINE_ACTIVE".to_string(), "true".to_string())],
-            Some("trash"),
+            RM,
             true,
         ),
     ];
 
     cases
         .into_iter()
-        .map(
-            |(name, command, env_map, expected_action, expected_protected)| {
-                let detection = evaluate_detectors(&config.detectors, &env_map);
-                let matched = match_rule(&config.rules, &command);
-                let effective_action = if detection.protected {
-                    matched.map(|rule| rule.action.as_str())
-                } else {
-                    None
+        .map(|(name, command, env_map, accepted, expected_protected)| {
+            let detection = evaluate_detectors(&config.detectors, &env_map);
+            let rule = match_rule(&config.rules, &command).filter(|_| detection.protected);
+            let passed = detection.protected == expected_protected
+                && match rule {
+                    // Not any action of the user's own: `trash` would send the
+                    // source of a plain `rsync` away.
+                    Some(rule) if accepted.is_empty() => {
+                        !rule.is_builtin && rule.action == ActionKind::Block
+                    }
+                    Some(rule) => accepted.contains(&rule.action),
+                    None => accepted.is_empty(),
                 };
-                let passed = detection.protected == expected_protected
-                    && effective_action == expected_action;
-                let details = format!(
-                    "protected={} action={:?} detectors={:?}",
-                    detection.protected, effective_action, detection.matched_detectors
-                );
-                PolicyTestResult {
-                    name,
-                    passed,
-                    details,
-                }
-            },
-        )
+            let action = rule.map(|rule| rule.action.as_str());
+            let default = accepted.first().map(ActionKind::as_str);
+            let mut details = format!(
+                "protected={} action={:?} detectors={:?}",
+                detection.protected, action, detection.matched_detectors
+            );
+            if let Some(rule) = rule.filter(|rule| !rule.is_builtin) {
+                details.push_str(&format!(" (your rule `{}`)", rule.name));
+            }
+            if detection.protected != expected_protected {
+                details.push_str(&format!(" (expected: protected={expected_protected})"));
+            } else if !passed {
+                let accepted: Vec<_> = accepted.iter().map(ActionKind::as_str).collect();
+                details.push_str(&match accepted.as_slice() {
+                    [] => " (expected: no rule, or a `block` of your own)".to_string(),
+                    accepted => format!(" (expected: {})", accepted.join(" or ")),
+                });
+            } else if action != default {
+                details.push_str(&format!(" (default: {})", default.unwrap_or("no rule")));
+            }
+            PolicyTestResult {
+                name,
+                passed,
+                details,
+            }
+        })
         .collect()
 }
 
@@ -635,6 +659,102 @@ mod tests {
 
         let results = run_policy_tests(&load_result);
         assert!(results.iter().all(|item| item.passed));
+
+        // `passed` alone would also hold for a built-in rule that had turned
+        // into another accepted action.
+        let (trash, stash, block) = (Some("trash"), Some("stash-then-exec"), Some("block"));
+        let actions = [
+            trash, None, stash, block, block, None, block, None, trash, trash, trash, trash,
+        ];
+        assert_eq!(results.len(), actions.len());
+        for (item, action) in results.iter().zip(actions) {
+            let action = format!("action={action:?} ");
+            assert!(item.details.contains(&action), "{action}: {item:?}");
+        }
+    }
+
+    #[test]
+    fn a_built_in_rule_that_stops_protecting_or_catches_a_harmless_command_fails() {
+        // Set on the rule, not through a config file: which changes a config
+        // file may make is not what this asks.
+        for (rule, action, extra_word, row) in [
+            (
+                "rm-recursive-to-trash",
+                ActionKind::StashThenExec,
+                None,
+                "ai-rm-recursive-is-protected",
+            ),
+            (
+                "rm-recursive-to-trash",
+                ActionKind::LogOnly,
+                None,
+                "ai-rm-recursive-is-protected",
+            ),
+            (
+                "git-reset-hard-stash",
+                ActionKind::Trash,
+                None,
+                "git-reset-hard-stashes-before-exec",
+            ),
+            (
+                "git-push-force-block",
+                ActionKind::Trash,
+                None,
+                "config-parse-fallback-keeps-protection",
+            ),
+            (
+                "find-delete-block",
+                ActionKind::Trash,
+                None,
+                "find-delete-is-blocked",
+            ),
+            (
+                "rsync-delete-block",
+                ActionKind::Trash,
+                None,
+                "rsync-delete-is-blocked",
+            ),
+            (
+                "rsync-delete-block",
+                ActionKind::Block,
+                Some("-avz"),
+                "rsync-without-delete-passes",
+            ),
+        ] {
+            let mut config = Config::default();
+            let changed = config.rules.iter_mut().find(|r| r.name == rule).unwrap();
+            changed.action = action;
+            changed.match_any.extend(extra_word.map(String::from));
+            let results = run_policy_tests(&ConfigLoadResult {
+                config,
+                warnings: Vec::new(),
+                degraded: false,
+            });
+            let item = results.iter().find(|item| item.name == row).unwrap();
+            assert!(!item.passed, "{rule}: {}", item.details);
+            assert!(item.details.contains("(expected: "), "{}", item.details);
+        }
+    }
+
+    #[test]
+    fn an_ai_tool_that_is_not_detected_fails_without_blaming_the_rule() {
+        let mut config = Config::default();
+        config.detectors.retain(|d| d.name == "claude-code");
+        let results = run_policy_tests(&ConfigLoadResult {
+            config,
+            warnings: Vec::new(),
+            degraded: false,
+        });
+        let codex = results
+            .iter()
+            .find(|item| item.name == "codex-cli-is-protected")
+            .unwrap();
+        assert!(!codex.passed);
+        assert!(
+            codex.details.ends_with("(expected: protected=true)"),
+            "{}",
+            codex.details
+        );
     }
 
     #[test]
