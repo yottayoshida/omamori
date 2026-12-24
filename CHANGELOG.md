@@ -11,6 +11,7 @@ The format is based on Keep a Changelog.
 - A wrapper option's value that reads like a guarded command is no longer taken for one: a directory given to `env -C` or a prompt given to `sudo -p` can be named `git` or `rm`. ([#613](https://github.com/yottayoshida/omamori/issues/613))
 - An expansion that only fills in a value is no longer blocked as an obfuscated command: the value of an option the hook did not know (`sudo --user "${USER}" make`, `env --chdir="${DIR}" make`), or of an assignment written in quotes or with `+=` (`sudo env "A=${B}" make`, `args+=("${x}")`). ([#613](https://github.com/yottayoshida/omamori/issues/613))
 - The PATH shim no longer reads the letters of an exclude pattern or a path given to `git clean` as options, so one that holds an `x` is not taken for `-x`. ([#614](https://github.com/yottayoshida/omamori/issues/614))
+- `move-to` keeps every file when the destination volume takes the names of two targets for one. On a default macOS volume, moving `a/foo` and `b/Foo` in one command put the second over the first, and the command reported two files moved; two Unicode forms of one name did the same. A folder with such a name replaced the first one if that was empty, and otherwise the command was refused with the first already moved; both are now kept. On 1.6.0 and before. ([#611](https://github.com/yottayoshida/omamori/issues/611))
 
 ### Security
 

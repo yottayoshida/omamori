@@ -246,7 +246,9 @@ impl ExecOps for SystemOps {
         )?;
 
         let mut moved = 0usize;
-        let mut used_names = std::collections::HashSet::new();
+        // Not started at 1 again for each target: a thousand files of one name
+        // would take half a million lookups.
+        let mut next_number = std::collections::HashMap::new();
         for target in targets {
             let src = PathBuf::from(target);
             let base_name = src
@@ -254,21 +256,27 @@ impl ExecOps for SystemOps {
                 .unwrap_or(src.as_os_str())
                 .to_string_lossy()
                 .into_owned();
-            // Deduplicate basenames: append _2, _3, etc. if collision
-            let unique_name = if used_names.contains(&base_name) {
-                let mut counter = 2u32;
-                loop {
-                    let candidate = format!("{base_name}_{counter}");
-                    if !used_names.contains(&candidate) {
-                        break candidate;
+            // Not a set of the names given so far: `foo` and `Foo` are one name
+            // on some volumes, and the second would be moved over the first.
+            // Not `exists()` either: it answers "no" for a broken link.
+            let number = next_number.entry(base_name.clone()).or_insert(1u32);
+            let dest = loop {
+                let candidate = sub_dir.join(match *number {
+                    1 => base_name.clone(),
+                    n => format!("{base_name}_{n}"),
+                });
+                *number += 1;
+                match std::fs::symlink_metadata(&candidate) {
+                    Ok(_) => continue,
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => break candidate,
+                    Err(e) => {
+                        return Err(format!(
+                            "failed to move `{target}` to `{}`: {e}",
+                            candidate.display()
+                        ));
                     }
-                    counter += 1;
                 }
-            } else {
-                base_name.clone()
             };
-            used_names.insert(unique_name.clone());
-            let dest = sub_dir.join(&unique_name);
 
             std::fs::rename(&src, &dest).map_err(|e| {
                 if e.raw_os_error() == Some(18) {
@@ -847,6 +855,111 @@ mod tests {
         assert!(sub_entries.contains(&"file.txt_2".to_string()));
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    fn payloads_after_moving(test: &str, names: &[&str]) -> Vec<String> {
+        let root = make_temp_dir(test);
+        let dest = root.join("dest");
+        std::fs::create_dir(&dest).unwrap();
+        let mut targets = Vec::new();
+        for (i, name) in names.iter().enumerate() {
+            let parent = root.join(format!("from{i}"));
+            std::fs::create_dir(&parent).unwrap();
+            std::fs::write(parent.join(name), i.to_string()).unwrap();
+            targets.push(parent.join(name).to_string_lossy().into_owned());
+        }
+
+        assert_eq!(real_ops().move_to_dir(&targets, &dest), Ok(names.len()));
+
+        let mut payloads: Vec<String> = std::fs::read_dir(sole_staging_dir(&dest))
+            .unwrap()
+            .map(|entry| std::fs::read_to_string(entry.unwrap().path()).unwrap())
+            .collect();
+        payloads.sort();
+        let _ = std::fs::remove_dir_all(&root);
+        payloads
+    }
+
+    #[test]
+    #[serial_test::serial(home_env)]
+    fn move_to_dir_keeps_both_files_whose_names_differ_only_in_case() {
+        assert_eq!(
+            payloads_after_moving("names-case", &["foo", "Foo"]),
+            ["0", "1"]
+        );
+    }
+
+    #[test]
+    #[serial_test::serial(home_env)]
+    fn move_to_dir_keeps_both_files_whose_names_differ_only_in_normalization() {
+        assert_eq!(
+            payloads_after_moving("names-unicode", &["caf\u{e9}", "cafe\u{301}"]),
+            ["0", "1"]
+        );
+    }
+
+    #[test]
+    #[serial_test::serial(home_env)]
+    fn move_to_dir_does_not_number_a_name_into_one_already_moved() {
+        assert_eq!(
+            payloads_after_moving("names-number-case", &["foo", "FOO_2", "foo"]),
+            ["0", "1", "2"]
+        );
+        assert_eq!(
+            payloads_after_moving("names-number-taken", &["foo_3", "foo", "foo", "foo"]),
+            ["0", "1", "2", "3"]
+        );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    #[serial_test::serial(home_env)]
+    fn move_to_dir_does_not_number_a_file_onto_a_broken_link() {
+        let root = make_temp_dir("names-broken-link");
+        let dest = root.join("dest");
+        for dir in ["dest", "a", "b", "c"] {
+            std::fs::create_dir(root.join(dir)).unwrap();
+        }
+        std::os::unix::fs::symlink("nowhere", root.join("a/foo_2")).unwrap();
+        std::fs::write(root.join("b/foo"), "b").unwrap();
+        std::fs::write(root.join("c/foo"), "c").unwrap();
+        let targets =
+            ["a/foo_2", "b/foo", "c/foo"].map(|p| root.join(p).to_string_lossy().into_owned());
+
+        assert_eq!(real_ops().move_to_dir(&targets, &dest), Ok(3));
+
+        let staged = sole_staging_dir(&dest);
+        assert_eq!(
+            std::fs::read_link(staged.join("foo_2")).unwrap(),
+            Path::new("nowhere")
+        );
+        assert_eq!(std::fs::read_dir(&staged).unwrap().count(), 3);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    #[serial_test::serial(home_env)]
+    fn move_to_dir_keeps_both_folders_whose_names_differ_only_in_case() {
+        for (test, inside_the_first) in [
+            ("names-folders", Some("inside")),
+            ("names-empty-folder", None),
+        ] {
+            let root = make_temp_dir(test);
+            let dest = root.join("dest");
+            for dir in ["dest", "a/pkg", "b/PKG"] {
+                std::fs::create_dir_all(root.join(dir)).unwrap();
+            }
+            if let Some(file) = inside_the_first {
+                std::fs::write(root.join("a/pkg").join(file), "").unwrap();
+            }
+            let targets = ["a/pkg", "b/PKG"].map(|p| root.join(p).to_string_lossy().into_owned());
+
+            assert_eq!(real_ops().move_to_dir(&targets, &dest), Ok(2), "{test}");
+
+            let kept = std::fs::read_dir(sole_staging_dir(&dest)).unwrap().count();
+            assert_eq!(kept, 2, "{test}");
+            let _ = std::fs::remove_dir_all(&root);
+        }
     }
 
     #[test]
