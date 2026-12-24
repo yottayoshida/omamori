@@ -107,6 +107,71 @@ fn omamori_test_command_succeeds_with_defaults() {
 }
 
 #[test]
+fn omamori_test_accepts_a_stricter_action_and_fails_without_protection() {
+    // Not under temp_dir(): on macOS a `move-to` destination is refused there,
+    // which switches the rule off.
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("target/test-scratch")
+        .join(format!("policy-test-{}", std::process::id()));
+    fs::create_dir_all(&root).unwrap();
+    let config = root.join("config.toml");
+    let to_block = |rule: &str| format!("[[rules]]\nname = \"{rule}\"\naction = \"block\"\n");
+    let own = |command: &str, word: &str, action: &str| {
+        format!(
+            "[[rules]]\nname = \"mine\"\ncommand = \"{command}\"\naction = \"{action}\"\n\
+             match_any = [\"{word}\"]\ndestination = \"{}\"\n",
+            root.display()
+        )
+    };
+    let rm_off = "[overrides]\nrm-recursive-to-trash = false\n";
+    let (rm, reset) = ("ai-rm-recursive-is-protected", "git-reset-hard-stashes");
+    let rsync = "rsync-without-delete-passes";
+
+    for (text, row, action, passes) in [
+        (to_block("rm-recursive-to-trash"), rm, Some("block"), true),
+        (to_block("git-reset-hard-stash"), reset, Some("block"), true),
+        (rm_off.to_string(), rm, None, false),
+        (
+            own("rm", "-rf", "move-to") + rm_off,
+            rm,
+            Some("move-to"),
+            true,
+        ),
+        (
+            own("rm", "-rf", "log-only") + rm_off,
+            rm,
+            Some("log-only"),
+            false,
+        ),
+        (own("rsync", "-avz", "block"), rsync, Some("block"), true),
+        (own("rsync", "-avz", "trash"), rsync, Some("trash"), false),
+    ] {
+        fs::write(&config, &text).unwrap();
+        // Any wider and the file is ignored: the defaults would then pass here.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&config, fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        let output = Command::new(binary())
+            .args(["test", "--config"])
+            .arg(&config)
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let line = stdout.lines().find(|line| line.contains(row)).unwrap();
+        let verdict = if passes { "  PASS  " } else { "  FAIL  " };
+        assert!(line.starts_with(verdict), "{text}{line}");
+        assert!(
+            line.contains(&format!("action={action:?} ")),
+            "{text}{line}"
+        );
+        assert_eq!(output.status.success(), passes, "{text}{stdout}");
+    }
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
 fn malformed_config_falls_back_to_defaults() {
     let path = unique_path("broken");
     fs::write(&path, "[[rules]\nname = ").unwrap();
