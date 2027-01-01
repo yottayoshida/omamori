@@ -790,7 +790,8 @@ fn run_config_add(args: &[OsString]) -> Result<i32, AppError> {
         return Err(AppError::Config(format!(
             "`{}` is a core safety rule id and cannot be shadowed.\n  \
              Core rule ids are non-overridable to prevent self-disablement (DI-13).\n  \
-             To adjust a core rule: omamori override disable {}\n  \
+             To make it stricter: set `action = \"block\"` on it in config.toml\n  \
+             To switch it off: omamori override disable {}\n  \
              To see core vs custom rules: omamori config list",
             parsed.rule_name, parsed.rule_name
         )));
@@ -931,7 +932,7 @@ fn run_config_add(args: &[OsString]) -> Result<i32, AppError> {
     );
     eprintln!("[[rules]]\n{rendered_entry}");
     emit_config_warnings(&post);
-    eprintln!("Next: run `omamori test` to verify the rule fires.");
+    eprintln!("Next: run `omamori explain -- <command>` to see which rule catches it.");
     eprintln!("      run `omamori config list` to see it alongside built-ins.");
 
     Ok(0)

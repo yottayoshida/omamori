@@ -22,7 +22,7 @@ First decide: is this a **one-off** (you need this command to go through right n
 
 ### One-off → break-glass
 
-Use a time-limited bypass for the specific rule that fired. See [I need to bypass temporarily](#i-need-to-bypass-temporarily) below.
+Use a time-limited bypass for the specific built-in rule that fired. See [I need to bypass temporarily](#i-need-to-bypass-temporarily) below. For a rule of your own, run `omamori config disable <rule-name>` in a plain terminal, and `omamori config enable <rule-name>` afterwards.
 
 ### Recurring → adjust the ruleset
 
@@ -41,13 +41,15 @@ Use a time-limited bypass for the specific rule that fired. See [I need to bypas
 
    You'll also see `omamori config disable <rule-name>` — that's for non-core rules. Every built-in rule currently ships as core, so it rejects any built-in name ("is a core safety rule and cannot be disabled"); `override disable`, used above, is what actually works on a built-in today.
 
-3. Or scope the behavior more precisely with a custom rule instead of disabling a built-in — again, **in a plain terminal**, since `config add` mutates config too and is blocked when run through an AI agent:
+3. To put a rule of your own in place of a built-in one, or to block more than the built-in rules do, add a custom rule — again, **in a plain terminal**, since `config add` mutates config too and is blocked when run through an AI agent:
 
    ```bash
    omamori config add my-rule --command <cmd> --action <block|trash|stash|log-only|move-to> --match-any <token>
    ```
 
    (`--action move-to` additionally requires `--destination <abs-path>`; omitting it is a usage error, not a silently-ignored flag.)
+
+   Where a built-in rule catches the same command, only `--action block` takes effect. A rule with another action applies once the built-in one is off; [Configuration](configuration.md#rule-configuration) shows the order for `move-to`.
 
    `config disable`/`config enable` accept custom rule names too (not just built-ins) — `omamori config disable my-rule` toggles the rule you just scaffolded. One honest caveat: this only works when the rule is written in `[[rules]]` array-of-tables form (which is what `config add` writes). A custom rule written by hand as an inline array (`rules = [{ name = "my-rule", ... }]`) still can't be toggled via `config disable`/`enable` — those commands will refuse rather than risk corrupting the file. To change or remove a rule in that form, edit `~/.config/omamori/config.toml` directly, then check it with `omamori config validate`.
 
@@ -80,6 +82,7 @@ What to know before you reach for it:
 - **Duration**: defaults to 1 hour; accepted range is 5 minutes to 24 hours. At most 3 bypasses can be active at once.
 - **It requires a real interactive terminal.** The confirmation prompt cannot be answered from a pipe, a script, or an AI agent's shell — that is a deliberate safety gate, not a bug. Run it yourself, in your own terminal.
 - **Recorded by default.** Activation, expiry, and every command that passes through an active bypass land in the audit log (`omamori audit show`) as long as audit logging is enabled — a bypass is visible, not silent.
+- **Only the built-in rule you name is lifted.** A rule of your own is not one `break-glass` takes, and a `block` rule of yours that catches the same command keeps blocking it.
 - **Core self-protection rules can't be bypassed** (the `omamori-*-block` family). That's [DI-13](../SECURITY.md#design-invariants-v090), and it's what makes it safe to document this command openly: an AI agent cannot run it on your behalf.
 
 If you find yourself breaking glass for the same rule repeatedly, that's the recurring case — adjust the ruleset instead ([previous section](#omamori-blocked-something-legitimate)).

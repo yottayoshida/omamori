@@ -130,6 +130,7 @@ fn omamori_test_accepts_a_stricter_action_and_fails_without_protection() {
     for (text, row, action, passes) in [
         (to_block("rm-recursive-to-trash"), rm, Some("block"), true),
         (to_block("git-reset-hard-stash"), reset, Some("block"), true),
+        (own("rm", "-rf", "block"), rm, Some("block"), true),
         (rm_off.to_string(), rm, None, false),
         (
             own("rm", "-rf", "move-to") + rm_off,
@@ -3154,12 +3155,26 @@ fn setup_rejects_implicit_dev_build_source() {
 /// hook-check binary inherits these env vars and resolves both
 /// config and audit paths to the temp dir.
 fn run_hook_check(input: &str) -> (String, String, i32) {
+    run_hook_check_with_config(input, None)
+}
+
+fn run_hook_check_with_config(input: &str, config: Option<&str>) -> (String, String, i32) {
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_nanos();
     let test_home = std::env::temp_dir().join(format!("omamori-cli-hookcheck-{nanos}"));
     let _ = std::fs::create_dir_all(&test_home);
+    if let Some(config) = config {
+        let path = test_home.join(".config/omamori/config.toml");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, config).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        }
+    }
 
     let mut child = Command::new(binary())
         .args(["hook-check", "--provider", "claude-code"])
@@ -3245,6 +3260,22 @@ fn hook_check_block_rule_has_empty_stdout_and_exit_2() {
     let (stdout, _, exit_code) = run_hook_check(&pretooluse_bash_json("rm -rf /"));
     assert_eq!(exit_code, 2, "BLOCK must exit with code 2");
     assert!(stdout.trim().is_empty(), "BLOCK stdout must be empty");
+}
+
+#[test]
+fn hook_check_blocks_rm_rf_whatever_action_the_config_gives_the_built_in_rule() {
+    let rm_rf = pretooluse_bash_json("rm -rf d");
+    for action in ["move-to", "stash-then-exec", "log-only"] {
+        let config = format!(
+            "[[rules]]\nname = \"rm-recursive-to-trash\"\naction = \"{action}\"\n\
+             destination = \"/Users/you/.omamori-quarantine/\"\n"
+        );
+        let (_, stderr, exit_code) = run_hook_check_with_config(&rm_rf, Some(&config));
+        assert_eq!(exit_code, 2, "{action}: {stderr}");
+    }
+
+    let off = "[overrides]\nrm-recursive-to-trash = false\n";
+    assert_eq!(run_hook_check_with_config(&rm_rf, Some(off)).2, 0);
 }
 
 /// V-004, V-005: BLOCK (env unset tamper) — stdout empty, exit code 2
@@ -4768,6 +4799,26 @@ fn break_glass_lifts_only_the_rule_it_names() {
         (alone, then_force, then_pipe, then_pipe_under_block),
         (0, 2, 0, 2)
     );
+}
+
+#[cfg(unix)]
+#[test]
+fn break_glass_on_a_built_in_rule_leaves_a_block_of_ones_own_in_force() {
+    let (home, _) = strict_break_glass_home("bg-own-block-612");
+    let config = home.join(".config/omamori/config.toml");
+    let exit_with_own_rule = |action: &str| {
+        let own = format!(
+            "[[rules]]\nname = \"my rule; x\"\ncommand = \"rm\"\naction = \"{action}\"\n\
+             match_any = [\"-rf\"]\n"
+        );
+        fs::write(&config, own).unwrap();
+        let (output, exit) = hook_check_in(&home, "rm -rf /tmp/test", false);
+        (exit, output)
+    };
+    let (blocked, output) = exit_with_own_rule("block");
+    let (passed, _) = exit_with_own_rule("trash");
+    let _ = fs::remove_dir_all(&home);
+    assert_eq!((blocked, passed), (2, 0), "{output}");
 }
 
 #[cfg(unix)]
@@ -9228,5 +9279,70 @@ fn an_ai_rm_under_a_move_to_rule_keeps_every_file_whose_name_differs_only_in_cas
     let last = rows.last().unwrap();
     assert_eq!(last["action"], "move-to", "{last}");
     assert_eq!(last["target_count"], 2, "{last}");
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn the_documented_steps_for_move_to_move_a_folder_an_ai_removes() {
+    let repo = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    // Not under temp_dir(): see the test above.
+    let root = repo
+        .join("target/test-scratch")
+        .join(format!("move-to-docs-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    let home = root.join("home");
+    let quarantine = root.join("quarantine");
+    fs::create_dir_all(home.join(".config")).unwrap();
+    fs::create_dir_all(&quarantine).unwrap();
+    config_add_init(&home.join(".config"));
+    let docs = fs::read_to_string(repo.join("docs/configuration.md")).unwrap();
+    let steps = docs
+        .split("```bash\n")
+        .filter_map(|block| block.split("```").next())
+        .find(|block| block.contains("move-to"))
+        .unwrap()
+        .replace(
+            "/Users/you/.omamori-quarantine",
+            quarantine.to_str().unwrap(),
+        );
+    let steps: Vec<_> = steps
+        .lines()
+        .filter_map(|line| line.strip_prefix("omamori "))
+        .collect();
+    assert_eq!(steps.len(), 2, "{steps:?}");
+    for step in steps {
+        let output = config_add_cmd(&home.join(".config"))
+            .args(shell_words::split(step).unwrap())
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{step}: {stderr}");
+    }
+    // This test runs below `target/`, which is regenerable by default: files
+    // there are removed, not moved.
+    let config = home.join(".config/omamori/config.toml");
+    let text = fs::read_to_string(&config).unwrap();
+    fs::write(
+        &config,
+        text.replace("\n[context]\n", "\n[context]\nregenerable_paths = []\n"),
+    )
+    .unwrap();
+
+    for (moved, option) in ["-r", "-rf", "-R", "-fR"].into_iter().enumerate() {
+        fs::create_dir_all(root.join("d")).unwrap();
+        fs::write(root.join("d/file"), option).unwrap();
+
+        let output = exec_as_ai(&root, &home, &["rm", option, "d"], &[]);
+
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(0), "{option}: {stderr}");
+        assert!(!root.join("d").exists(), "{option}");
+        let kept: Vec<String> = fs::read_dir(&quarantine)
+            .unwrap()
+            .filter_map(|entry| fs::read_to_string(entry.unwrap().path().join("d/file")).ok())
+            .collect();
+        assert_eq!(kept.len(), moved + 1, "{option}: {kept:?}");
+        assert!(kept.iter().any(|kept| kept == option), "{option}: {kept:?}");
+    }
     let _ = fs::remove_dir_all(&root);
 }

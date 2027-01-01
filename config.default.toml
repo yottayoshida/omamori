@@ -1,6 +1,8 @@
 # omamori default configuration
 #
-# Built-in rules are always inherited. This file shows the full schema.
+# Built-in rules are always inherited. This file shows the full schema, but on
+# a built-in rule only `message`, and `action` to "block", can be changed.
+# To switch one off: omamori override disable <rule>
 # To customize, create ~/.config/omamori/config.toml with only the rules
 # you want to change. Run `omamori init` to generate a starter template.
 
@@ -50,7 +52,6 @@ command = "rm"
 action = "trash"
 match_any = ["-r", "-rf", "-fr", "--recursive"]
 message = "omamori moved the recursive rm targets to Trash instead of deleting them"
-# enabled = true  # default; set to false to disable
 
 [[rules]]
 name = "git-reset-hard-stash"
@@ -165,12 +166,15 @@ match_all = ["key", "rotate"]
 message = "omamori blocked audit key rotation via AI — run it yourself in a plain terminal if you intended to rotate the signing key"
 
 # --- Example: move-to action (new in v0.2) ---
+# Takes effect once the built-in rule is off. Which steps, in which order:
+# docs/configuration.md, "Move files to a custom directory"
+#
 # [[rules]]
 # name = "rm-to-backup"
 # command = "rm"
 # action = "move-to"
 # destination = "/Users/you/.omamori-quarantine/"  # under your home directory, not /tmp
-# match_any = ["-r", "-rf", "-fr", "--recursive"]
+# match_any = ["-r", "-R", "--recursive"]
 # message = "omamori moved targets to backup instead of deleting"
 
 # --- Context-aware evaluation (enabled by default since v0.10.9) ---

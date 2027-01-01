@@ -205,7 +205,7 @@ When `--json-error` is passed to `omamori hook-check`, **all deny paths** emit a
 - `matched_pattern`: the protected pattern token when known. `null` for structural blocks, Phase 1B token-level detections, input validation errors, and the `"unresolvable-base"` fail-close case above (no pattern was ever evaluated, so none is reported)
 - `matched_position`: byte range `[start, end)` of the match in the original command string when known; `null` when position tracking is not available for the layer
 - `warnings` (optional, #494): the lines text mode would have printed while handling the block, in the same order — operator warnings from the audit layer (a key store it cannot use, an append that failed, a high-water-mark it could not advance), from the detector configuration (an invalid detector entry in `config.toml`), from the structural policy routing (a config that failed to load or is degraded, a staging write that failed under `[audit] strict = true`), from a break-glass bypass that could not be audited, and the notes that come with them (the audit log's periodic prune, `omamori: pruned N audit entries …`; the staging prune's count). Human text that may name paths, for display rather than parsing; the same lines reach the same session through stderr in text mode. Absent when there is nothing to report — with a healthy store and configuration that is every run except the one whose append triggers the audit log's periodic prune — so output that parsed before still parses the same
-- `hint`: action guidance for the AI agent consumer. Every hint that names an omamori command uses a "Tell the user:" pattern: the agent is to pass it on rather than run it, because the command is refused to an agent. Shell-command blocks tell the user they can run `omamori explain -- <command>` in their own terminal. Each word that is not plain letters, digits and `_ . / : @ + - ,` is single-quoted, so under a default bash or zsh the pasted line runs `explain` alone (a user's own zsh global alias on a plain word is outside this). The command is not embedded — the hint says `omamori explain -- <the command>` — when quoting would make `explain` read it differently from the hook (a `$'…'` word, for one), when it holds a backtick, or when it holds non-ASCII characters, which the hook's parser does not carry through intact ([#586](https://github.com/yottayoshida/omamori/issues/586)). The text-mode hint for a rule block also names `omamori break-glass --rule <rule>`, except for the `omamori-*-block` rules, which break-glass cannot lift; a block because an active bypass could not be audited under `[audit] strict = true` says so instead. Input validation and file protection blocks direct the AI to inform the user and offer alternatives — the `"unresolvable-base"` case's hint explicitly says the file's protection status was never determined, not that it matched a protected pattern
+- `hint`: action guidance for the AI agent consumer. Every hint that names an omamori command uses a "Tell the user:" pattern: the agent is to pass it on rather than run it, because the command is refused to an agent. Shell-command blocks tell the user they can run `omamori explain -- <command>` in their own terminal. Each word that is not plain letters, digits and `_ . / : @ + - ,` is single-quoted, so under a default bash or zsh the pasted line runs `explain` alone (a user's own zsh global alias on a plain word is outside this). The command is not embedded — the hint says `omamori explain -- <the command>` — when quoting would make `explain` read it differently from the hook (a `$'…'` word, for one), when it holds a backtick, or when it holds non-ASCII characters, which the hook's parser does not carry through intact ([#586](https://github.com/yottayoshida/omamori/issues/586)). The text-mode hint for a block by a built-in rule also names `omamori break-glass --rule <rule>`, except for the `omamori-*-block` rules, which break-glass cannot lift; a block because an active bypass could not be audited under `[audit] strict = true` says so instead. For a rule of the user's own, which break-glass does not take, it names `omamori config disable <rule>`. Input validation and file protection blocks direct the AI to inform the user and offer alternatives — the `"unresolvable-base"` case's hint explicitly says the file's protection status was never determined, not that it matched a protected pattern
 
 **Layer values**:
 
@@ -281,11 +281,13 @@ The built-in rules are structurally enforced in the binary. Config.toml cannot d
 | Field | User can override? | Rationale |
 |-------|-------------------|-----------|
 | `enabled` | **No** | Core purpose of immutability |
-| `action` | **No** (downgrade blocked; upgrade allowed) | `log-only` downgrade = effective disable |
-| `command` | **No** | Changed command = rule never matches |
+| `action` | **Only to `block`** | `log-only` = effective disable. `trash`, `move-to` and `stash-then-exec` each protect against some commands and not others, so none of them is an upgrade of another ([#612](https://github.com/yottayoshida/omamori/issues/612)) |
+| `command`, `subcommand` | **No** | Changed command = rule never matches |
 | `match_all` / `match_any` | **No** | Empty arrays = unexpected match behavior |
 | `destination` | **No** | Tied to action semantics |
 | `message` | **Yes** | Localization / customization. No security impact |
+
+A rule of the user's own cannot weaken one either: where both match a command, the user's applies only if its action is `block`.
 
 ### Override Mechanism
 
@@ -886,7 +888,7 @@ An `rm` caught by a trash rule is let through as log-only when everything it rem
 
 - The directory is `confstr(_CS_DARWIN_USER_TEMP_DIR)`, used only when its canonical form is exactly `/private/var/folders/<one>/<one>/T`, it is a real directory, and the current user owns it. `/var/folders/<a>` is root's but the directories below it are the user's, so `T` can be replaced by a link; the canonical shape check rejects that. `TMPDIR` is never read — an agent sets it.
 - `/private/tmp` is not included: it is shared between users and sessions.
-- Only rules whose action is trash are affected. An `rm` rule a user wrote to block or move is not.
+- Only rules whose action is trash are affected. An `rm` rule of the user's own is not, whether it blocks or, with the built-in rule off, moves files.
 - **Residual**: a mount point placed inside the temporary directory (a bind mount or a disk image attached there) is removed through by `rm`, which crosses mount points unless given `-x`. Comparing devices would see only the top level, so this is not checked.
 
 ### Context Message Accuracy (v0.4.1)
@@ -918,7 +920,7 @@ When context evaluation overrides a rule's action, the user-facing message is no
 ## Config Merge Model (v0.2+)
 
 Built-in rules are always loaded first. User config rules are merged by `name`:
-- Matching name → fields are overridden (partial overrides supported)
+- Matching name → fields are overridden (partial overrides supported; on a built-in rule only `message`, and `action` to `block`)
 - New name → added as a new rule (requires `command` + `action`)
 - Duplicate names in user config → warning, first occurrence wins
 

@@ -240,7 +240,8 @@ impl ActionKind {
     }
 
     /// Defense level: higher = stronger protection.
-    /// Used to prevent downgrade of core rules' action via config.
+    /// Actions that share a level are not interchangeable: `stash-then-exec` on
+    /// an `rm` runs the real `rm`.
     pub fn defense_level(&self) -> u8 {
         match self {
             Self::LogOnly => 0,
@@ -341,17 +342,30 @@ pub fn match_rule<'a>(
     rules: &'a [RuleConfig],
     invocation: &CommandInvocation,
 ) -> Option<&'a RuleConfig> {
-    let mut enabled = rules.iter().filter(|rule| rule.enabled);
-    let by_words = enabled.clone().find(|rule| rule_matches(rule, invocation));
-    let by_effect =
-        built_in_rule_by_effect(invocation).and_then(|name| enabled.find(|rule| rule.name == name));
+    let matching = |is_builtin: bool| {
+        rules.iter().filter(move |rule| {
+            rule.enabled && rule.is_builtin == is_builtin && rule_matches(rule, invocation)
+        })
+    };
+    let by_effect = built_in_rule_by_effect(invocation)
+        .and_then(|name| rules.iter().find(|rule| rule.enabled && rule.name == name));
     // Not the first that matches: words count anywhere on the line, so
     // `git clean -fdx -- reset --hard` is a reset too, stashed for and then run.
-    // A tie goes to the words, which a rule of the user's own may hold.
-    [by_effect, by_words]
+    // A tie goes to the effect: break-glass lifts a rule by name, and must not
+    // lift one that only a word brought in.
+    let built_in = [matching(true).next(), by_effect]
         .into_iter()
         .flatten()
-        .max_by_key(|rule| rule.action.defense_level())
+        .max_by_key(|rule| rule.action.defense_level());
+    // Not by level here: `trash`, `move-to` and `stash-then-exec` share one, and
+    // each fails to protect against some command that another one is there for.
+    // A `block` of the user's own goes first even over a built-in one, or
+    // break-glass on the built-in rule would lift it too.
+    let own = match built_in {
+        Some(_) => matching(false).find(|rule| rule.action == ActionKind::Block),
+        None => matching(false).next(),
+    };
+    own.or(built_in)
 }
 
 // Not as more words in the rules: `-i` for `git clean -i` would stop
@@ -880,39 +894,73 @@ mod tests {
         }
     }
 
+    fn own_rule(name: &str, command: &str, word: &str, action: ActionKind) -> RuleConfig {
+        RuleConfig::new(name, command, action, vec![word.into()], Vec::new(), None)
+    }
+
     #[test]
-    fn a_rule_of_ones_own_yields_to_a_built_in_one_only_where_that_is_stricter() {
-        let block = "git-push-force-block";
-        for (program, word, action, line, expected) in [
-            ("rm", "-R", ActionKind::Block, "rm -R d", "mine"),
-            ("rm", "-R", ActionKind::MoveTo, "rm -R d", "mine"),
+    fn a_rule_of_ones_own_goes_before_a_built_in_one_only_to_block() {
+        for (program, word, built_in, lines) in [
+            ("rm", "d", "rm-recursive-to-trash", ["rm -rf d", "rm -R d"]),
             (
                 "git",
-                "push",
-                ActionKind::LogOnly,
-                "git push o main",
-                "mine",
+                "reset",
+                "git-reset-hard-stash",
+                ["git reset --hard", "git reset --har"],
             ),
             (
                 "git",
                 "push",
-                ActionKind::LogOnly,
-                "git push o +main",
-                block,
+                "git-push-force-block",
+                ["git push --force", "git push o +main"],
             ),
         ] {
-            let mut rules = crate::config::default_rules();
-            let words = vec![word.to_string()];
-            rules.push(RuleConfig::new(
-                "mine",
-                program,
-                action,
-                words,
-                Vec::new(),
-                None,
-            ));
-            assert_eq!(rule_for(&rules, line).as_deref(), Some(expected), "{line}");
+            for (action, expected) in [
+                (ActionKind::LogOnly, built_in),
+                (ActionKind::Trash, built_in),
+                (ActionKind::MoveTo, built_in),
+                (ActionKind::StashThenExec, built_in),
+                (ActionKind::Block, "mine"),
+            ] {
+                let mut rules = crate::config::default_rules();
+                rules.push(own_rule("mine", program, word, action.clone()));
+                for line in lines {
+                    assert_eq!(
+                        rule_for(&rules, line).as_deref(),
+                        Some(expected),
+                        "{line} with a rule of one's own that is {action:?}"
+                    );
+                }
+            }
         }
+    }
+
+    #[test]
+    fn rules_of_ones_own_apply_in_the_order_written() {
+        let mut rules = crate::config::default_rules();
+        rules.push(own_rule("allow", "git", "docs", ActionKind::LogOnly));
+        rules.push(own_rule("stop", "git", "push", ActionKind::Block));
+        assert_eq!(
+            rule_for(&rules, "git push o docs").as_deref(),
+            Some("allow")
+        );
+        assert_eq!(rule_for(&rules, "git push o main").as_deref(), Some("stop"));
+    }
+
+    #[test]
+    fn a_block_of_ones_own_applies_where_an_earlier_rule_of_ones_own_gives_way() {
+        let mut rules = crate::config::default_rules();
+        rules.push(own_rule("move", "rm", "-r", ActionKind::MoveTo));
+        rules.push(own_rule("stop", "rm", "-rf", ActionKind::Block));
+        assert_eq!(rule_for(&rules, "rm -rf d").as_deref(), Some("stop"));
+    }
+
+    #[test]
+    fn of_two_built_in_rules_as_strict_the_one_for_what_the_command_does_applies() {
+        assert_eq!(
+            rule_for(&crate::config::default_rules(), "git clean -f push").as_deref(),
+            Some("git-clean-force-block")
+        );
     }
 
     // --- target_args tests (Fix 1) ---

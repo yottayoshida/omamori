@@ -642,10 +642,6 @@ fn config_add_disable_enable_roundtrip_for_custom_rule() {
 
     let config_path = config_dir.join("omamori").join("config.toml");
     let after_disable = fs::read_to_string(&config_path).unwrap();
-    // Scoped to the live `[[rules]]` block for this rule — the config
-    // *template* separately contains commented-out `# # enabled = false`
-    // boilerplate for every built-in, which would false-positive a
-    // whole-file substring check for either half of this assertion.
     let disabled_block = rule_block(&after_disable, "my-custom-guard");
     assert!(
         disabled_block.contains("curl") && disabled_block.contains("enabled = false"),
@@ -682,10 +678,6 @@ fn config_add_disable_enable_roundtrip_for_custom_rule() {
         "rule body must survive enable too (not deleted by the core-rule stub-cleanup path): \
          {after_enable}"
     );
-    // Scope the `enabled = false` check to the live `[[rules]]` block for
-    // this rule specifically — the config *template* itself contains
-    // commented-out `# # enabled = false` boilerplate for every built-in,
-    // which would false-positive a whole-file substring check.
     let live_block = rule_block(&after_enable, "my-custom-guard");
     assert!(
         !live_block.contains("enabled = false"),
