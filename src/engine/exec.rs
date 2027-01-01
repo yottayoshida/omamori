@@ -5,7 +5,6 @@ use std::path::PathBuf;
 
 use super::shim::run_command;
 use crate::AppError;
-use crate::util::binary_name;
 
 pub(crate) fn run_exec_command(args: &[OsString]) -> Result<i32, AppError> {
     let mut position = 2usize;
@@ -31,5 +30,5 @@ pub(crate) fn run_exec_command(args: &[OsString]) -> Result<i32, AppError> {
         .get(position + 1)
         .ok_or_else(|| AppError::Usage("missing command after `--`".to_string()))?;
     let command_args = &args[(position + 2)..];
-    run_command(binary_name(program), command_args, config_path.as_deref())
+    run_command(program, command_args, config_path.as_deref())
 }
