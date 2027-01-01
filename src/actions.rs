@@ -178,7 +178,7 @@ impl SystemOps {
 
 impl ExecOps for SystemOps {
     fn passthrough(&mut self, invocation: &CommandInvocation) -> io::Result<i32> {
-        let status = Command::new(&self.real_program)
+        let status = crate::util::command_starting(&self.real_program)
             .args(&invocation.args)
             .status()?;
         Ok(exit_code_from_status(status))

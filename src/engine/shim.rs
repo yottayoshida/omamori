@@ -4,7 +4,7 @@
 //! detector → rules → context → action → audit.
 
 use std::env;
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 
 use crate::AppError;
@@ -18,7 +18,9 @@ use crate::integrity;
 use crate::rules::{self, CommandInvocation, RuleConfig, match_rule};
 use time::OffsetDateTime;
 
-use crate::util::{clone_lossy, resolve_real_command, should_block_for_sudo};
+use crate::util::{
+    binary_name, clone_lossy, command_starting, resolve_real_command, should_block_for_sudo,
+};
 
 /// Upper bound on the hook script and `settings.json` reads on this path
 /// (#468). See `atomic_file::read_to_string_capped`: a non-regular file here
@@ -73,7 +75,7 @@ pub(crate) fn run_shim(program: &str, args: &[OsString]) -> Result<i32, AppError
     // config independently (default_config_path(), already fail-closed via
     // context::home_dir()) — it does not depend on base_dir at all, so an
     // unusable HOME degrades only self-heal above, never enforcement here.
-    run_command(program.to_string(), args, None)
+    run_command(program.as_ref(), args, None)
 }
 
 // ---------------------------------------------------------------------------
@@ -536,7 +538,7 @@ pub(crate) fn strict_mode_fix_line(allow_repair: bool) -> &'static str {
 }
 
 pub(crate) fn run_command(
-    program: String,
+    program: &OsStr,
     args: &[OsString],
     config_path: Option<&Path>,
 ) -> Result<i32, AppError> {
@@ -557,7 +559,7 @@ pub(crate) fn run_command(
         .then(crate::audit::provenance::ProcessProvenance::collect);
 
     let invocation =
-        CommandInvocation::new(program.clone(), args.iter().map(clone_lossy).collect());
+        CommandInvocation::new(binary_name(program), args.iter().map(clone_lossy).collect());
     let env_pairs = env::vars().collect::<Vec<_>>();
     let detection = evaluate_detectors(&load_result.config.detectors, &env_pairs);
 
@@ -591,8 +593,8 @@ pub(crate) fn run_command(
 
     // Non-protected fast path: no AI environment detected = human terminal.
     if !detection.protected {
-        let resolved = resolve_real_command(&program)?;
-        let status = std::process::Command::new(&resolved)
+        let resolved = resolve_real_command(program)?;
+        let status = command_starting(&resolved)
             .args(&invocation.args)
             .status()?;
         let exit_code = actions::exit_code_from_status(status);
@@ -755,7 +757,7 @@ pub(crate) fn run_command(
         _ => None,
     };
 
-    let resolved_program = resolve_real_command(&program)?;
+    let resolved_program = resolve_real_command(program)?;
     let mut executor =
         ActionExecutor::new(SystemOps::new(resolved_program, detector_env_keys.clone()));
 
@@ -2071,7 +2073,7 @@ mod tests {
             }
         }
 
-        let result = run_command(program.to_string(), args, Some(&config_path));
+        let result = run_command(program.as_ref(), args, Some(&config_path));
 
         match saved_home {
             Some(v) => unsafe { std::env::set_var("HOME", v) },

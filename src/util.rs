@@ -1,8 +1,9 @@
 //! Shared utility functions used across CLI subcommands.
 
 use std::env;
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
+use std::process::Command;
 
 use super::AppError;
 
@@ -168,10 +169,10 @@ pub(crate) fn flag_value_str(
 // String / OsString utilities
 // ---------------------------------------------------------------------------
 
-pub(crate) fn binary_name(path: &OsString) -> String {
+pub(crate) fn binary_name(path: &OsStr) -> String {
     Path::new(path)
         .file_name()
-        .unwrap_or(path.as_os_str())
+        .unwrap_or(path)
         .to_string_lossy()
         .into_owned()
 }
@@ -206,49 +207,136 @@ unsafe fn libc_geteuid() -> u32 {
 // PATH-based command resolution
 // ---------------------------------------------------------------------------
 
-pub(crate) fn resolve_real_command(program: &str) -> Result<PathBuf, AppError> {
+const STARTED_ENV: &str = "OMAMORI_STARTED";
+
+// A version manager's shim can hand its name back to PATH, where it finds ours
+// again. What was started is told apart by the parent, not by the path alone:
+// `git` also runs `git` from a hook, and that one has to start. Nor is it read
+// for `omamori exec`: `sh -c 'omamori exec -- sh'` can keep the parent, and
+// asks for `sh` anew.
+fn handed_back_by() -> Vec<PathBuf> {
+    if env::args_os()
+        .next()
+        .is_none_or(|argv0| binary_name(&argv0) == "omamori")
+    {
+        return Vec::new();
+    }
+    let value = env::var_os(STARTED_ENV).unwrap_or_default();
+    let mut entries = env::split_paths(&value);
+    let starter = entries.next();
+    if starter == Some(std::os::unix::process::parent_id().to_string().into()) {
+        entries.collect()
+    } else {
+        Vec::new()
+    }
+}
+
+pub(crate) fn command_starting(program: &Path) -> Command {
+    let mut command = Command::new(program);
+    let started = std::iter::once(std::process::id().to_string().into())
+        .chain(handed_back_by())
+        .chain(std::iter::once(program.to_path_buf()));
+    // Not a value that is not UTF-8: `env::vars()` panics on one.
+    if let Some(started) = env::join_paths(started)
+        .ok()
+        .filter(|it| it.to_str().is_some())
+    {
+        command.env(STARTED_ENV, started);
+    }
+    command
+}
+
+fn unable_to_run(path: &Path, why: impl std::fmt::Display) -> AppError {
+    AppError::Config(format!("unable to run `{}`: {why}", path.display()))
+}
+
+fn check_executable(path: &Path) -> std::io::Result<()> {
+    if path.is_dir() {
+        return Err(std::io::ErrorKind::IsADirectory.into());
+    }
+    let path = std::ffi::CString::new(path.as_os_str().as_encoded_bytes())?;
+    match unsafe { libc::access(path.as_ptr(), libc::X_OK) } {
+        0 => Ok(()),
+        _ => Err(std::io::Error::last_os_error()),
+    }
+}
+
+// Another install's shim counts too, by the name of what it links to: started
+// as `rm`, it would look for `rm` in the same PATH, find ours, and the two
+// would start each other without end.
+fn is_shim(candidate: &Path, current_exe: &Path) -> Result<bool, AppError> {
+    let is_named_omamori = |path: &Path| path.file_name() == Some(OsStr::new("omamori"));
+    let target = match candidate.canonicalize() {
+        Ok(target) => target,
+        // Not a reason to refuse: a sandbox that hides a folder above a program
+        // still runs it. A shim links to omamori by name, so one step shows it.
+        Err(_) if candidate.is_file() => candidate
+            .read_link()
+            .unwrap_or_else(|_| candidate.to_path_buf()),
+        Err(error) => return Err(unable_to_run(candidate, error)),
+    };
+    if is_named_omamori(candidate) {
+        return if target == current_exe {
+            Err(unable_to_run(candidate, "it is omamori itself"))
+        } else {
+            Ok(false)
+        };
+    }
+    Ok(target == current_exe || is_named_omamori(&target))
+}
+
+// Not the target of a link: a program can act on the name or the place it is
+// started from, as the `python` of a virtual environment does.
+pub(crate) fn resolve_real_command(program: &OsStr) -> Result<PathBuf, AppError> {
     let current_exe = env::current_exe()?;
     let current_exe = current_exe.canonicalize().unwrap_or(current_exe);
 
-    if program.contains(std::path::MAIN_SEPARATOR) {
-        let candidate = PathBuf::from(program);
-        let canonical = candidate.canonicalize().unwrap_or(candidate);
-        if canonical == current_exe {
-            return Err(AppError::Config(format!(
-                "refusing to resolve `{program}` to the omamori shim itself"
-            )));
+    let mut name = program;
+    if program
+        .as_encoded_bytes()
+        .contains(&(std::path::MAIN_SEPARATOR as u8))
+    {
+        let path = Path::new(program);
+        if !is_shim(path, &current_exe)? {
+            // Before the rule's action: a stash would be taken, and nothing run.
+            check_executable(path).map_err(|error| unable_to_run(path, error))?;
+            return Ok(path.to_path_buf());
         }
-        return Ok(canonical);
+        name = path.file_name().unwrap_or(program);
     }
 
     let path_value = env::var_os("PATH").ok_or_else(|| {
         AppError::Config("PATH is not set; unable to resolve real command".to_string())
     })?;
 
-    resolve_real_command_from_path(program, &path_value, &current_exe)
+    resolve_real_command_from_path(name, &path_value, &current_exe, &handed_back_by())
 }
 
 pub(crate) fn resolve_real_command_from_path(
-    program: &str,
-    path_value: &std::ffi::OsStr,
+    program: &OsStr,
+    path_value: &OsStr,
     current_exe: &Path,
+    handed_back_by: &[PathBuf],
 ) -> Result<PathBuf, AppError> {
-    for candidate_dir in env::split_paths(path_value) {
-        let candidate = candidate_dir.join(program);
-        if !candidate.is_file() {
-            continue;
+    for dir in env::split_paths(path_value) {
+        // An empty entry is the working directory. Joined as it is, it gives a
+        // bare name, which the OS looks up in PATH again and finds our shim.
+        let candidate = if dir.as_os_str().is_empty() {
+            Path::new(".").join(program)
+        } else {
+            dir.join(program)
+        };
+        if candidate.is_file()
+            && !handed_back_by.contains(&candidate)
+            && !is_shim(&candidate, current_exe)?
+        {
+            return Ok(candidate);
         }
-
-        let canonical = candidate.canonicalize().unwrap_or(candidate);
-        if canonical == current_exe {
-            continue;
-        }
-
-        return Ok(canonical);
     }
 
     Err(AppError::Config(format!(
-        "unable to locate the real `{program}` outside the omamori shim path"
+        "unable to locate the real `{}` outside the omamori shim path",
+        program.display()
     )))
 }
 
@@ -601,10 +689,60 @@ mod tests {
         std::fs::write(&real_path, "real").unwrap();
 
         let joined = env::join_paths([shim_dir.clone(), real_dir.clone()]).unwrap();
+        let resolved = resolve_real_command_from_path(
+            "rm".as_ref(),
+            &joined,
+            &shim_path.canonicalize().unwrap(),
+            &[],
+        )
+        .unwrap();
+        assert_eq!(resolved, real_path);
+
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    // Only here, never through a real binary: when this breaks, a shim starts
+    // another shim without end.
+    #[test]
+    #[serial_test::serial(cwd)]
+    fn a_program_found_in_the_working_directory_is_given_as_a_path() {
+        let resolved = resolve_real_command_from_path(
+            "Cargo.toml".as_ref(),
+            ":/usr/bin".as_ref(),
+            Path::new("/x"),
+            &[],
+        )
+        .unwrap();
+        assert_eq!(resolved, Path::new("./Cargo.toml"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_path_that_is_not_utf8_is_not_put_in_the_environment() {
+        use std::os::unix::ffi::OsStrExt;
+        for (program, expected) in [(&b"/x/a"[..], true), (&b"/x/\xff"[..], false)] {
+            let command = command_starting(Path::new(OsStr::from_bytes(program)));
+            let marked = command.get_envs().any(|(key, _)| key == STARTED_ENV);
+            assert_eq!(marked, expected, "{program:?}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_shim_of_another_omamori_is_passed_over() {
+        let root = std::env::temp_dir().join(format!("omamori-two-{}", std::process::id()));
+        for dir in ["bin", "shim", "real"] {
+            std::fs::create_dir_all(root.join(dir)).unwrap();
+        }
+        std::fs::write(root.join("bin/omamori"), "another omamori").unwrap();
+        std::os::unix::fs::symlink(root.join("bin/omamori"), root.join("shim/rm")).unwrap();
+        std::fs::write(root.join("real/rm"), "real").unwrap();
+
+        let path = env::join_paths([root.join("shim"), root.join("real")]).unwrap();
         let resolved =
-            resolve_real_command_from_path("rm", &joined, &shim_path.canonicalize().unwrap())
+            resolve_real_command_from_path("rm".as_ref(), &path, Path::new("/x/omamori"), &[])
                 .unwrap();
-        assert_eq!(resolved, real_path.canonicalize().unwrap());
+        assert_eq!(resolved, root.join("real/rm"));
 
         let _ = std::fs::remove_dir_all(root);
     }

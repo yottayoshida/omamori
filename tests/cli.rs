@@ -8943,29 +8943,39 @@ fn exec_as_ai(
     command: &[&str],
     env: &[(&str, String)],
 ) -> std::process::Output {
-    // Drop any installed omamori shim directory from PATH: with HOME
-    // redirected, omamori would not recognise the developer's real
-    // `~/.omamori/shim` as its own and would resolve the program to it.
+    // Not the inherited PATH as it is: omamori runs `git` from there itself, and
+    // an installed omamori's shim would answer.
     let path = std::env::var("PATH").unwrap_or_default();
     let path: Vec<&str> = path
         .split(':')
         .filter(|entry| !entry.contains("/.omamori/shim"))
         .collect();
-    let mut cmd = Command::new(binary());
-    clean_ai_env(&mut cmd);
-    cmd.env("PATH", path.join(":"))
-        .arg("exec")
-        .arg("--")
-        .args(command)
-        .current_dir(cwd)
-        .env("CLAUDECODE", "1")
-        .env("XDG_CONFIG_HOME", home.join(".config"))
-        .env("XDG_DATA_HOME", home.join(".local/share"));
-    isolate_git(&mut cmd, home);
+    let mut cmd = isolated(&binary(), cwd, home, &path.join(":"), true);
+    cmd.arg("exec").arg("--").args(command);
     for (key, value) in env {
         cmd.env(key, value);
     }
     cmd.output().unwrap()
+}
+
+fn isolated(
+    program: &str,
+    cwd: &std::path::Path,
+    home: &std::path::Path,
+    path: &str,
+    as_ai: bool,
+) -> Command {
+    let mut cmd = Command::new(program);
+    clean_ai_env(&mut cmd);
+    if as_ai {
+        cmd.env("CLAUDECODE", "1");
+    }
+    cmd.current_dir(cwd)
+        .env("PATH", path)
+        .env("XDG_CONFIG_HOME", home.join(".config"))
+        .env("XDG_DATA_HOME", home.join(".local/share"));
+    isolate_git(&mut cmd, home);
+    cmd
 }
 
 /// `git -C B reset --hard` (and the `--git-dir`/`--work-tree` spelling)
@@ -9221,6 +9231,498 @@ fn an_ai_plain_rm_through_exec_removes_the_file() {
     let audit = fs::read_to_string(home.join(".local/share/omamori/audit.jsonl")).unwrap();
     let last = audit.lines().last().unwrap();
     assert!(last.contains("\"action\":\"passthrough\""), "{last}");
+    let _ = fs::remove_dir_all(&root);
+}
+
+fn write_executable(path: &std::path::Path, script: &str) {
+    use std::os::unix::fs::PermissionsExt;
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(path, script).unwrap();
+    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+fn link(target: impl AsRef<std::path::Path>, at: &std::path::Path) {
+    fs::create_dir_all(at.parent().unwrap()).unwrap();
+    std::os::unix::fs::symlink(target, at).unwrap();
+}
+
+// Not the inherited PATH: it can hold an installed omamori's shims, and the
+// result would then depend on the machine.
+fn run_with_path(
+    program: &str,
+    args: &[&str],
+    root: &std::path::Path,
+    path: &str,
+    as_ai: bool,
+) -> std::process::Output {
+    let home = root.join("home");
+    fs::create_dir_all(home.join(".config")).unwrap();
+    isolated(program, root, &home, path, as_ai)
+        .args(args)
+        .output()
+        .unwrap()
+}
+
+const SYSTEM_PATH: &str = "/usr/bin:/bin";
+
+#[test]
+fn exec_runs_the_program_at_the_path_it_is_given() {
+    let root = unique_dir("exec-by-path");
+    let requested = root.join("requested/tool");
+    let on_path = root.join("on-path/tool");
+    write_executable(&requested, "#!/bin/sh\necho \"requested $0 $1\"\n");
+    write_executable(&on_path, "#!/bin/sh\necho \"on PATH $0 $1\"\n");
+    let same_name_on_path = format!("{}/on-path:{SYSTEM_PATH}", root.display());
+
+    for as_ai in [false, true] {
+        for path in [same_name_on_path.as_str(), SYSTEM_PATH] {
+            for given in [requested.to_str().unwrap(), "./requested/tool"] {
+                let output =
+                    run_with_path(&binary(), &["exec", "--", given, "a b"], &root, path, as_ai);
+                assert_eq!(
+                    String::from_utf8_lossy(&output.stdout),
+                    format!("requested {given} a b\n"),
+                    "AI: {as_ai}, PATH: {path}: {}",
+                    String::from_utf8_lossy(&output.stderr)
+                );
+            }
+        }
+        let output = run_with_path(
+            &binary(),
+            &["exec", "--", "tool", "a b"],
+            &root,
+            &same_name_on_path,
+            as_ai,
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&output.stdout),
+            format!("on PATH {} a b\n", on_path.display())
+        );
+    }
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn exec_runs_nothing_when_there_is_no_file_at_the_path_it_is_given() {
+    let root = unique_dir("exec-missing-path");
+    write_executable(&root.join("on-path/tool"), "#!/bin/sh\necho ran\n");
+    let path = format!("{}/on-path:{SYSTEM_PATH}", root.display());
+
+    for as_ai in [false, true] {
+        let output = run_with_path(
+            &binary(),
+            &["exec", "--", "./nowhere/tool"],
+            &root,
+            &path,
+            as_ai,
+        );
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(1), "{stderr}");
+        assert_eq!(String::from_utf8_lossy(&output.stdout), "");
+        assert!(stderr.contains("`./nowhere/tool`"), "{stderr}");
+    }
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn a_program_behind_a_link_runs_under_the_name_of_the_link() {
+    let root = unique_dir("exec-link-name");
+    write_executable(
+        &root.join("real/multi"),
+        "#!/bin/sh\necho \"called as ${0##*/}\"\n",
+    );
+    let linked = root.join("links/tool");
+    link(root.join("real/multi"), &linked);
+    let shim = root.join("shim/tool");
+    link(binary(), &shim);
+    let path = format!("{0}/shim:{0}/links:{SYSTEM_PATH}", root.display());
+    let binary = binary();
+
+    for as_ai in [false, true] {
+        for (program, args) in [
+            (
+                binary.as_str(),
+                vec!["exec", "--", linked.to_str().unwrap(), "x"],
+            ),
+            (binary.as_str(), vec!["exec", "--", "tool", "x"]),
+            (shim.to_str().unwrap(), vec!["x"]),
+        ] {
+            let output = run_with_path(program, &args, &root, &path, as_ai);
+            assert_eq!(
+                String::from_utf8_lossy(&output.stdout),
+                "called as tool\n",
+                "{program} {args:?}: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+    }
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn a_hard_reset_by_a_git_given_by_its_path_is_stashed_first() {
+    let root = unique_dir("exec-git-by-path");
+    let home = root.join("home");
+    fs::create_dir_all(home.join(".config")).unwrap();
+    let repo = fixture_repo(&root, &home, "repo", Some("uncommitted"));
+    let git = root.join("own/git");
+    write_executable(
+        &git,
+        &format!(
+            "#!/bin/sh\necho \"$*\" >> '{}'\nexec /usr/bin/git \"$@\"\n",
+            root.join("ran").display()
+        ),
+    );
+
+    let repo_arg = repo.to_str().unwrap();
+    let output = run_with_path(
+        &binary(),
+        &[
+            "exec",
+            "--",
+            git.to_str().unwrap(),
+            "-C",
+            repo_arg,
+            "reset",
+            "--hard",
+        ],
+        &root,
+        SYSTEM_PATH,
+        true,
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    assert_eq!(
+        fs::read_to_string(root.join("ran")).unwrap(),
+        format!("-C {repo_arg} reset --hard\n")
+    );
+    assert_eq!(fs::read_to_string(repo.join("f.txt")).unwrap(), "base\n");
+    assert_eq!(stash_count(&repo, &home), 1, "{stderr}");
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn an_ai_giving_a_guarded_command_by_its_path_is_still_stopped() {
+    use std::os::unix::fs::PermissionsExt;
+    let root = unique_dir("exec-guarded-by-path");
+    let file = root.join("f.txt");
+    fs::write(&file, "x").unwrap();
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o644)).unwrap();
+    let shim = root.join("shim/chmod");
+    link(binary(), &shim);
+    let git = root.join("own/git");
+    write_executable(
+        &git,
+        &format!("#!/bin/sh\necho ran > '{}'\n", root.join("ran").display()),
+    );
+
+    let file_arg = file.to_str().unwrap();
+    for (command, blocked) in [
+        (
+            vec!["/bin/chmod", "777", file_arg],
+            "omamori blocked chmod 777",
+        ),
+        (
+            vec![shim.to_str().unwrap(), "777", file_arg],
+            "omamori blocked chmod 777",
+        ),
+        (
+            vec![git.to_str().unwrap(), "push", "--force"],
+            "omamori blocked a force push",
+        ),
+        (
+            vec!["./own/git", "push", "--force"],
+            "omamori blocked a force push",
+        ),
+    ] {
+        let args: Vec<&str> = ["exec", "--"].into_iter().chain(command).collect();
+        let output = run_with_path(&binary(), &args, &root, SYSTEM_PATH, true);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(1), "{args:?}: {stderr}");
+        assert!(stderr.contains(blocked), "{args:?}: {stderr}");
+    }
+    assert_eq!(
+        fs::metadata(&file).unwrap().permissions().mode() & 0o777,
+        0o644
+    );
+    assert!(!root.join("ran").exists());
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn exec_runs_the_command_a_shim_stands_for_and_records_it_once() {
+    use std::os::unix::fs::PermissionsExt;
+    for as_ai in [false, true] {
+        let root = unique_dir("exec-shim-path");
+        let file = root.join("f.txt");
+        fs::write(&file, "x").unwrap();
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o644)).unwrap();
+        let shim = root.join("shim/chmod");
+        link(binary(), &shim);
+
+        let output = run_with_path(
+            &binary(),
+            &[
+                "exec",
+                "--",
+                shim.to_str().unwrap(),
+                "600",
+                file.to_str().unwrap(),
+            ],
+            &root,
+            SYSTEM_PATH,
+            as_ai,
+        );
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{stderr}");
+        assert_eq!(
+            fs::metadata(&file).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        let records = audit_rows_in(&root.join("home"));
+        assert_eq!(records.len(), 1, "AI: {as_ai}: {records:?}");
+        let _ = fs::remove_dir_all(&root);
+    }
+}
+
+#[test]
+fn exec_does_not_start_omamori_itself_or_another_one_in_its_place() {
+    let root = unique_dir("exec-itself");
+    let other = root.join("other/omamori");
+    write_executable(&other, "#!/bin/sh\necho \"another omamori\"\n");
+    let binary = binary();
+    let own_dir = std::path::Path::new(&binary).parent().unwrap();
+    let path = format!(
+        "{}:{}/other:{SYSTEM_PATH}",
+        own_dir.display(),
+        root.display()
+    );
+
+    for as_ai in [false, true] {
+        for given in [binary.as_str(), "omamori"] {
+            let output = run_with_path(
+                &binary,
+                &["exec", "--", given, "--version"],
+                &root,
+                &path,
+                as_ai,
+            );
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert_eq!(output.status.code(), Some(1), "{given}: {stderr}");
+            assert_eq!(String::from_utf8_lossy(&output.stdout), "", "{given}");
+            assert!(stderr.contains("omamori itself"), "{given}: {stderr}");
+        }
+        let output = run_with_path(
+            &binary,
+            &["exec", "--", other.to_str().unwrap(), "--version"],
+            &root,
+            &path,
+            as_ai,
+        );
+        assert_eq!(String::from_utf8_lossy(&output.stdout), "another omamori\n");
+    }
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn a_program_that_hands_its_name_back_to_path_is_followed_by_the_next_one() {
+    let root = unique_dir("exec-handed-back");
+    let shim = root.join("shim/tool");
+    link(binary(), &shim);
+    // Gives up by itself: when this breaks, the two start each other without end.
+    write_executable(
+        &root.join("manager"),
+        &format!(
+            "#!/bin/sh\necho \"$0\" >> '{0}/calls'\n\
+             [ \"$(wc -l < '{0}/calls')\" -gt 8 ] && exit 99\n\
+             exec '{1}' \"$@\"\n",
+            root.display(),
+            shim.display()
+        ),
+    );
+    let managers = [root.join("one/tool"), root.join("two/tool")];
+    for manager in &managers {
+        link(root.join("manager"), manager);
+    }
+    write_executable(&root.join("real/tool"), "#!/bin/sh\necho \"real $1\"\n");
+    let path = format!(
+        "{0}/shim:{0}/one:{0}/two:{0}/real:{SYSTEM_PATH}",
+        root.display()
+    );
+
+    for as_ai in [false, true] {
+        for (program, args) in [
+            (shim.to_str().unwrap(), vec!["x"]),
+            (binary().as_str(), vec!["exec", "--", "tool", "x"]),
+            (
+                binary().as_str(),
+                vec!["exec", "--", managers[0].to_str().unwrap(), "x"],
+            ),
+        ] {
+            let _ = fs::remove_file(root.join("calls"));
+            let output = run_with_path(program, &args, &root, &path, as_ai);
+            assert_eq!(
+                String::from_utf8_lossy(&output.stdout),
+                "real x\n",
+                "{args:?}: {:?} {}",
+                output.status.code(),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert_eq!(
+                fs::read_to_string(root.join("calls")).unwrap(),
+                format!("{}\n{}\n", managers[0].display(), managers[1].display()),
+                "{args:?}"
+            );
+        }
+    }
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn a_program_that_calls_its_own_name_reaches_itself_again() {
+    let root = unique_dir("exec-calls-itself");
+    link(binary(), &root.join("shim/tool"));
+    write_executable(
+        &root.join("real/tool"),
+        "#!/bin/sh\nif [ \"$1\" = outer ]; then tool inner; fi\necho \"$1 ran\"\n",
+    );
+    let path = format!("{0}/shim:{0}/real:{SYSTEM_PATH}", root.display());
+    for as_ai in [false, true] {
+        let output = run_with_path(
+            root.join("shim/tool").to_str().unwrap(),
+            &["outer"],
+            &root,
+            &path,
+            as_ai,
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&output.stdout),
+            "inner ran\nouter ran\n",
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn a_git_that_cannot_be_run_stashes_nothing() {
+    use std::os::unix::fs::PermissionsExt;
+    let root = unique_dir("exec-git-not-executable");
+    let home = root.join("home");
+    fs::create_dir_all(home.join(".config")).unwrap();
+    let repo = fixture_repo(&root, &home, "repo", Some("uncommitted"));
+    let not_executable = root.join("own/git");
+    write_executable(&not_executable, "#!/bin/sh\n");
+    fs::set_permissions(&not_executable, fs::Permissions::from_mode(0o644)).unwrap();
+    let directory = root.join("dir/git");
+    fs::create_dir_all(&directory).unwrap();
+
+    for git in [&not_executable, &directory] {
+        let git = git.to_str().unwrap();
+        let output = run_with_path(
+            &binary(),
+            &[
+                "exec",
+                "--",
+                git,
+                "-C",
+                repo.to_str().unwrap(),
+                "reset",
+                "--hard",
+            ],
+            &root,
+            SYSTEM_PATH,
+            true,
+        );
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(1), "{stderr}");
+        assert!(stderr.contains(&format!("`{git}`")), "{stderr}");
+        assert_eq!(
+            fs::read_to_string(repo.join("f.txt")).unwrap(),
+            "uncommitted\n"
+        );
+        assert_eq!(stash_count(&repo, &home), 0, "{stderr}");
+    }
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn exec_asked_for_again_by_what_it_started_finds_the_same_program() {
+    let root = unique_dir("exec-nested");
+    write_executable(
+        &root.join("real/tool"),
+        &format!(
+            "#!/bin/sh\n[ \"$1\" = outer ] && exec '{}' exec -- tool inner\necho \"$1 ran\"\n",
+            binary()
+        ),
+    );
+    let path = format!("{}/real:{SYSTEM_PATH}", root.display());
+    for as_ai in [false, true] {
+        let output = run_with_path(
+            &binary(),
+            &["exec", "--", "tool", "outer"],
+            &root,
+            &path,
+            as_ai,
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&output.stdout),
+            "inner ran\n",
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    let _ = fs::remove_dir_all(&root);
+}
+
+// Agents run commands in sandboxes, and one can hide a folder above the
+// program: no path through it resolves, though everything in it still runs.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_program_runs_where_the_sandbox_hides_a_folder_above_it() {
+    let root = unique_dir("exec-sandbox").canonicalize().unwrap();
+    let hidden = root.join("hidden");
+    let file = hidden.join("bin/file");
+    let linked = hidden.join("links/linked");
+    write_executable(&file, "#!/bin/sh\necho ran\n");
+    link(&file, &linked);
+    for name in ["file", "linked"] {
+        link(binary(), &hidden.join("shim").join(name));
+    }
+    let profile = format!(
+        "(version 1)(allow default)(deny file-read-metadata (literal \"{}\"))",
+        hidden.display()
+    );
+    let path = format!("{0}/shim:{0}/bin:{0}/links:{SYSTEM_PATH}", hidden.display());
+    let binary = binary();
+    for given in [
+        "file",
+        "linked",
+        file.to_str().unwrap(),
+        linked.to_str().unwrap(),
+    ] {
+        for as_ai in [false, true] {
+            let recorded = audit_rows_in(&root.join("home")).len();
+            let output = run_with_path(
+                "/usr/bin/sandbox-exec",
+                &["-p", &profile, &binary, "exec", "--", given],
+                &root,
+                &path,
+                as_ai,
+            );
+            assert_eq!(
+                String::from_utf8_lossy(&output.stdout),
+                "ran\n",
+                "{given}: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            if as_ai {
+                let records = audit_rows_in(&root.join("home"));
+                assert_eq!(records.len(), recorded + 1, "{given}: {records:?}");
+            }
+        }
+    }
     let _ = fs::remove_dir_all(&root);
 }
 

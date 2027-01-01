@@ -15,6 +15,12 @@ omamori explain [--json] -- <cmd...>     # Show what would happen to a command a
 omamori test [--config PATH]             # Verify policy rules
 omamori status [--refresh]               # Health check all defense layers (exit 0/1/2)
 omamori exec [--config PATH] -- CMD      # Run command through policy engine
+                                         # When the rules let CMD run, omamori exec starts the program it names: a path is
+                                         #   used as it is written, and a name is looked up in PATH. omamori's own shims are
+                                         #   passed over, and a path to one runs the command it stands for; omamori itself is
+                                         #   not started this way. When a program replaces itself with its own name from PATH,
+                                         #   as a version manager's shim can, omamori's shim goes on to the next one there.
+                                         #   The rules go by the name, which is the last part of a path
 
 omamori report [--last 7d] [--json] [--verbose]  # Aggregate audit summary (1d–90d)
 
